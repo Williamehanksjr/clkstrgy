@@ -515,7 +515,14 @@ def main() -> None:
                 zorder=5,
             )
 
-        ax_price.legend(loc="upper left", fontsize=8, facecolor="#202020", edgecolor="#444444")
+        ax_price.legend(
+            loc="upper left",
+            fontsize=8,
+            facecolor="#202020",
+            edgecolor="#666666",
+            labelcolor="white",
+            framealpha=0.95,
+        )
 
         ax_macd.plot(macd.index, macd.values, label=f"MACD ({selected_interval_label})", color="#00d4ff", lw=1.1)
         ax_macd.plot(signal.index, signal.values, label="Signal", color="#ff8f00", lw=1.1)
@@ -528,7 +535,14 @@ def main() -> None:
         ax_macd.axhline(0, color="gray", lw=0.8)
         ax_macd.set_ylabel("MACD")
         ax_macd.grid(alpha=0.2)
-        ax_macd.legend(loc="upper left", fontsize=8)
+        ax_macd.legend(
+            loc="upper left",
+            fontsize=8,
+            facecolor="#202020",
+            edgecolor="#666666",
+            labelcolor="white",
+            framealpha=0.95,
+        )
 
         ax_rsi.plot(rsi.index, rsi.values, label=f"RSI(14) {selected_interval_label}", color="#8e44ad", lw=1.2)
         ax_rsi.axhline(70, color="red", linestyle="--", lw=0.9)
@@ -537,7 +551,14 @@ def main() -> None:
         ax_rsi.set_ylabel("RSI")
         ax_rsi.set_xlabel("Time (UTC)")
         ax_rsi.grid(alpha=0.2)
-        ax_rsi.legend(loc="upper left", fontsize=8)
+        ax_rsi.legend(
+            loc="upper left",
+            fontsize=8,
+            facecolor="#202020",
+            edgecolor="#666666",
+            labelcolor="white",
+            framealpha=0.95,
+        )
 
         fig.tight_layout()
 
