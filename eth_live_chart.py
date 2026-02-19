@@ -379,23 +379,58 @@ def main() -> None:
 
         poc, val, vah = volume_profile_levels(close.tail(300), vol.tail(300))
 
-        macd_long_times: list[pd.Timestamp] = []
-        macd_long_prices: list[float] = []
-        macd_short_times: list[pd.Timestamp] = []
-        macd_short_prices: list[float] = []
+        macd_rsi_long_entry_times: list[pd.Timestamp] = []
+        macd_rsi_long_entry_prices: list[float] = []
+        macd_rsi_long_exit_times: list[pd.Timestamp] = []
+        macd_rsi_long_exit_prices: list[float] = []
+        macd_rsi_short_entry_times: list[pd.Timestamp] = []
+        macd_rsi_short_entry_prices: list[float] = []
+        macd_rsi_short_exit_times: list[pd.Timestamp] = []
+        macd_rsi_short_exit_prices: list[float] = []
         if len(ind_close) >= 2:
             cross_up = (macd.shift(1) <= signal.shift(1)) & (macd > signal)
             cross_down = (macd.shift(1) >= signal.shift(1)) & (macd < signal)
+            # Combined MACD + RSI signal state machine.
+            # 0 = flat, 1 = long, -1 = short
+            position = 0
+            for ts in ind_close.index[1:]:
+                price_at_ts = float(ind_close.loc[ts])
+                rsi_now = float(rsi.loc[ts]) if ts in rsi.index else 50.0
+                cu = bool(cross_up.loc[ts]) if ts in cross_up.index else False
+                cd = bool(cross_down.loc[ts]) if ts in cross_down.index else False
 
-            long_idx = cross_up[cross_up.fillna(False)].index
-            short_idx = cross_down[cross_down.fillna(False)].index
+                long_entry = cu and rsi_now >= 50.0 and rsi_now <= 72.0
+                short_entry = cd and rsi_now <= 50.0 and rsi_now >= 28.0
+                long_exit = cd or rsi_now >= 72.0 or rsi_now <= 40.0
+                short_exit = cu or rsi_now <= 28.0 or rsi_now >= 60.0
 
-            for ts in long_idx:
-                macd_long_times.append(ts)
-                macd_long_prices.append(float(ind_close.loc[ts]))
-            for ts in short_idx:
-                macd_short_times.append(ts)
-                macd_short_prices.append(float(ind_close.loc[ts]))
+                if position == 0:
+                    if long_entry:
+                        position = 1
+                        macd_rsi_long_entry_times.append(ts)
+                        macd_rsi_long_entry_prices.append(price_at_ts)
+                    elif short_entry:
+                        position = -1
+                        macd_rsi_short_entry_times.append(ts)
+                        macd_rsi_short_entry_prices.append(price_at_ts)
+                elif position == 1:
+                    if long_exit:
+                        position = 0
+                        macd_rsi_long_exit_times.append(ts)
+                        macd_rsi_long_exit_prices.append(price_at_ts)
+                        if short_entry:
+                            position = -1
+                            macd_rsi_short_entry_times.append(ts)
+                            macd_rsi_short_entry_prices.append(price_at_ts)
+                else:  # position == -1
+                    if short_exit:
+                        position = 0
+                        macd_rsi_short_exit_times.append(ts)
+                        macd_rsi_short_exit_prices.append(price_at_ts)
+                        if long_entry:
+                            position = 1
+                            macd_rsi_long_entry_times.append(ts)
+                            macd_rsi_long_entry_prices.append(price_at_ts)
 
         # Price/range crossing alerts
         price_now = float(close.iloc[-1])
@@ -417,7 +452,7 @@ def main() -> None:
         ax_rsi.cla()
 
         ax_price.plot(close.index, close.values, color="white", lw=1.4, label="ETH-USD")
-        ax_price.set_title("ETH-USD Live Price with MACD Entry Points")
+        ax_price.set_title("ETH-USD Live Price with MACD+RSI Entry/Exit Points")
         ax_price.set_ylabel("Price (USD)")
         ax_price.grid(alpha=0.2)
         ax_price.set_facecolor("#111111")
@@ -439,24 +474,44 @@ def main() -> None:
         if vah is not None:
             ax_price.axhline(vah, color="#ff9f1c", linestyle=":", lw=0.9, alpha=0.7, label="VAH")
 
-        if macd_long_times:
+        if macd_rsi_long_entry_times:
             ax_price.scatter(
-                macd_long_times,
-                macd_long_prices,
+                macd_rsi_long_entry_times,
+                macd_rsi_long_entry_prices,
                 marker="^",
                 color="lime",
                 s=50,
-                label=f"MACD long ({selected_interval_label})",
+                label=f"Long entry (MACD+RSI {selected_interval_label})",
                 zorder=5,
             )
-        if macd_short_times:
+        if macd_rsi_long_exit_times:
             ax_price.scatter(
-                macd_short_times,
-                macd_short_prices,
+                macd_rsi_long_exit_times,
+                macd_rsi_long_exit_prices,
+                marker="x",
+                color="#b2ff59",
+                s=55,
+                label=f"Long exit (MACD+RSI {selected_interval_label})",
+                zorder=5,
+            )
+        if macd_rsi_short_entry_times:
+            ax_price.scatter(
+                macd_rsi_short_entry_times,
+                macd_rsi_short_entry_prices,
                 marker="v",
                 color="magenta",
                 s=50,
-                label=f"MACD short ({selected_interval_label})",
+                label=f"Short entry (MACD+RSI {selected_interval_label})",
+                zorder=5,
+            )
+        if macd_rsi_short_exit_times:
+            ax_price.scatter(
+                macd_rsi_short_exit_times,
+                macd_rsi_short_exit_prices,
+                marker="x",
+                color="#ff80ab",
+                s=55,
+                label=f"Short exit (MACD+RSI {selected_interval_label})",
                 zorder=5,
             )
 
