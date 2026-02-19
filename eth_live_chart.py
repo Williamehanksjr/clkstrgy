@@ -36,6 +36,12 @@ PRODUCT_ID = "ETH-USD"
 MAX_POINTS = 1800  # Keep last 30 minutes @ 1Hz
 VOLUME_PROFILE_BINS = 30
 VALUE_AREA_FRACTION = 0.70
+INDICATOR_INTERVALS = {
+    "5m": "5min",
+    "15m": "15min",
+    "1hr": "1h",
+    "4hr": "4h",
+}
 
 
 @dataclass
@@ -238,23 +244,80 @@ def main() -> None:
     upper_bound: Optional[float] = None
     next_click_is_lower = True
 
-    entries_long_x: list[pd.Timestamp] = []
-    entries_long_y: list[float] = []
-    entries_short_x: list[pd.Timestamp] = []
-    entries_short_y: list[float] = []
-
     last_above_upper: Optional[bool] = None
     last_below_lower: Optional[bool] = None
+    selected_interval_label = "15m"
+    interval_menu_open = False
+    interval_options = list(INDICATOR_INTERVALS.keys())
 
     fig, (ax_price, ax_macd, ax_rsi) = plt.subplots(
         3, 1, sharex=True, figsize=(13, 9), gridspec_kw={"height_ratios": [3, 1, 1]}
     )
     fig.canvas.manager.set_window_title("ETH-USD Live: Price, MACD, RSI")
+    fig.subplots_adjust(top=0.88)
+
+    interval_button = fig.text(
+        0.5,
+        0.97,
+        f"Indicator Interval: {selected_interval_label} ▼",
+        ha="center",
+        va="top",
+        color="white",
+        fontsize=11,
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#2b2b2b", edgecolor="#888888"),
+    )
+    option_artists = []
+    for idx, label in enumerate(interval_options):
+        option = fig.text(
+            0.5,
+            0.94 - (idx * 0.03),
+            label,
+            ha="center",
+            va="top",
+            color="white",
+            fontsize=10,
+            visible=False,
+            bbox=dict(boxstyle="round,pad=0.2", facecolor="#3a3a3a", edgecolor="#666666"),
+        )
+        option_artists.append(option)
 
     def on_click(event) -> None:
         nonlocal lower_bound, upper_bound, next_click_is_lower
+        nonlocal selected_interval_label, interval_menu_open
+        if event.x is None or event.y is None:
+            return
+
+        canvas = fig.canvas
+        renderer = canvas.get_renderer()
+        interval_bbox = interval_button.get_window_extent(renderer=renderer)
+        if interval_bbox.contains(event.x, event.y):
+            interval_menu_open = not interval_menu_open
+            for option in option_artists:
+                option.set_visible(interval_menu_open)
+            canvas.draw_idle()
+            return
+
+        if interval_menu_open:
+            for label, option in zip(interval_options, option_artists):
+                opt_bbox = option.get_window_extent(renderer=renderer)
+                if opt_bbox.contains(event.x, event.y):
+                    selected_interval_label = label
+                    interval_button.set_text(f"Indicator Interval: {selected_interval_label} ▼")
+                    interval_menu_open = False
+                    for opt in option_artists:
+                        opt.set_visible(False)
+                    print(f"[interval] MACD/RSI interval set to {selected_interval_label}")
+                    canvas.draw_idle()
+                    return
+            interval_menu_open = False
+            for opt in option_artists:
+                opt.set_visible(False)
+            canvas.draw_idle()
+            return
+
         if event.inaxes != ax_price or event.ydata is None:
             return
+
         y = float(event.ydata)
         if next_click_is_lower:
             lower_bound = y
@@ -302,26 +365,37 @@ def main() -> None:
         close = view["price"]
         vol = view["volume"].fillna(0.0)
 
-        macd, signal, hist = compute_macd(close)
-        rsi = compute_rsi(close, period=14)
+        interval_rule = INDICATOR_INTERVALS[selected_interval_label]
+        indicator_df = view.resample(interval_rule).agg({"price": "last", "volume": "sum"}).dropna()
+        ind_close = indicator_df["price"]
+
+        macd = pd.Series(dtype=float)
+        signal = pd.Series(dtype=float)
+        hist = pd.Series(dtype=float)
+        rsi = pd.Series(dtype=float)
+        if not ind_close.empty:
+            macd, signal, hist = compute_macd(ind_close)
+            rsi = compute_rsi(ind_close, period=14)
+
         poc, val, vah = volume_profile_levels(close.tail(300), vol.tail(300))
 
-        # Entry logic (simple and transparent):
-        # Long: MACD bullish crossover, RSI recovering from oversold, price above POC.
-        # Short: MACD bearish crossover, RSI rolling down from overbought, price below POC.
-        if len(close) >= 2:
-            macd_cross_up = macd.iloc[-2] <= signal.iloc[-2] and macd.iloc[-1] > signal.iloc[-1]
-            macd_cross_down = macd.iloc[-2] >= signal.iloc[-2] and macd.iloc[-1] < signal.iloc[-1]
-            last_rsi = float(rsi.iloc[-1])
-            last_price = float(close.iloc[-1])
-            ts = close.index[-1]
+        macd_long_times: list[pd.Timestamp] = []
+        macd_long_prices: list[float] = []
+        macd_short_times: list[pd.Timestamp] = []
+        macd_short_prices: list[float] = []
+        if len(ind_close) >= 2:
+            cross_up = (macd.shift(1) <= signal.shift(1)) & (macd > signal)
+            cross_down = (macd.shift(1) >= signal.shift(1)) & (macd < signal)
 
-            if poc is not None and macd_cross_up and 35 <= last_rsi <= 60 and last_price > poc:
-                entries_long_x.append(ts)
-                entries_long_y.append(last_price)
-            if poc is not None and macd_cross_down and 40 <= last_rsi <= 70 and last_price < poc:
-                entries_short_x.append(ts)
-                entries_short_y.append(last_price)
+            long_idx = cross_up[cross_up.fillna(False)].index
+            short_idx = cross_down[cross_down.fillna(False)].index
+
+            for ts in long_idx:
+                macd_long_times.append(ts)
+                macd_long_prices.append(float(ind_close.loc[ts]))
+            for ts in short_idx:
+                macd_short_times.append(ts)
+                macd_short_prices.append(float(ind_close.loc[ts]))
 
         # Price/range crossing alerts
         price_now = float(close.iloc[-1])
@@ -343,7 +417,7 @@ def main() -> None:
         ax_rsi.cla()
 
         ax_price.plot(close.index, close.values, color="white", lw=1.4, label="ETH-USD")
-        ax_price.set_title("ETH-USD Live Price with Entry Points")
+        ax_price.set_title("ETH-USD Live Price with MACD Entry Points")
         ax_price.set_ylabel("Price (USD)")
         ax_price.grid(alpha=0.2)
         ax_price.set_facecolor("#111111")
@@ -365,39 +439,43 @@ def main() -> None:
         if vah is not None:
             ax_price.axhline(vah, color="#ff9f1c", linestyle=":", lw=0.9, alpha=0.7, label="VAH")
 
-        if entries_long_x:
+        if macd_long_times:
             ax_price.scatter(
-                entries_long_x,
-                entries_long_y,
+                macd_long_times,
+                macd_long_prices,
                 marker="^",
                 color="lime",
                 s=50,
-                label="Long entry",
+                label=f"MACD long ({selected_interval_label})",
                 zorder=5,
             )
-        if entries_short_x:
+        if macd_short_times:
             ax_price.scatter(
-                entries_short_x,
-                entries_short_y,
+                macd_short_times,
+                macd_short_prices,
                 marker="v",
                 color="magenta",
                 s=50,
-                label="Short entry",
+                label=f"MACD short ({selected_interval_label})",
                 zorder=5,
             )
 
         ax_price.legend(loc="upper left", fontsize=8, facecolor="#202020", edgecolor="#444444")
 
-        ax_macd.plot(macd.index, macd.values, label="MACD", color="#00d4ff", lw=1.1)
+        ax_macd.plot(macd.index, macd.values, label=f"MACD ({selected_interval_label})", color="#00d4ff", lw=1.1)
         ax_macd.plot(signal.index, signal.values, label="Signal", color="#ff8f00", lw=1.1)
-        colors = np.where(hist.values >= 0, "#4caf50", "#f44336")
-        ax_macd.bar(hist.index, hist.values, color=colors, alpha=0.55, width=0.0005, label="Hist")
+        colors = np.where(hist.values >= 0, "#4caf50", "#f44336") if not hist.empty else []
+        bar_width = 0.003
+        if len(hist.index) >= 2:
+            dt_days = (hist.index[1] - hist.index[0]).total_seconds() / 86400.0
+            bar_width = max(0.001, dt_days * 0.65)
+        ax_macd.bar(hist.index, hist.values, color=colors, alpha=0.55, width=bar_width, label="Hist")
         ax_macd.axhline(0, color="gray", lw=0.8)
         ax_macd.set_ylabel("MACD")
         ax_macd.grid(alpha=0.2)
         ax_macd.legend(loc="upper left", fontsize=8)
 
-        ax_rsi.plot(rsi.index, rsi.values, label="RSI(14)", color="#8e44ad", lw=1.2)
+        ax_rsi.plot(rsi.index, rsi.values, label=f"RSI(14) {selected_interval_label}", color="#8e44ad", lw=1.2)
         ax_rsi.axhline(70, color="red", linestyle="--", lw=0.9)
         ax_rsi.axhline(30, color="green", linestyle="--", lw=0.9)
         ax_rsi.set_ylim(0, 100)
