@@ -415,6 +415,20 @@ def play_alert(direction: str) -> None:
         print("\a", end="", flush=True)
 
 
+def play_short_alert_tone() -> None:
+    try:
+        sound = "/System/Library/Sounds/Sosumi.aiff"
+        subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        print("\a", end="", flush=True)
+
+
+def continuous_short_alert_loop(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        play_short_alert_tone()
+        stop_event.wait(1.2)
+
+
 def main() -> None:
     selected_symbol = select_symbol_at_startup()
     client = build_data_client(selected_symbol)
@@ -430,6 +444,9 @@ def main() -> None:
 
     last_above_upper: Optional[bool] = None
     last_below_lower: Optional[bool] = None
+    prev_position_state: Optional[int] = None
+    short_alert_stop_event: Optional[threading.Event] = None
+    short_alert_thread: Optional[threading.Thread] = None
     selected_interval_label = "15m"
     interval_menu_open = False
     interval_options = list(INDICATOR_INTERVALS.keys())
@@ -564,7 +581,8 @@ def main() -> None:
             df = df.iloc[-MAX_POINTS:]
 
     def update(_frame_idx: int):
-        nonlocal last_above_upper, last_below_lower
+        nonlocal last_above_upper, last_below_lower, prev_position_state
+        nonlocal short_alert_stop_event, short_alert_thread
 
         ingest_queue()
         if df.empty:
@@ -640,6 +658,25 @@ def main() -> None:
                             position = 1
                             macd_rsi_long_entry_times.append(ts)
                             macd_rsi_long_entry_prices.append(price_at_ts)
+
+            if prev_position_state is not None:
+                if prev_position_state != -1 and position == -1:
+                    if short_alert_thread is None or not short_alert_thread.is_alive():
+                        short_alert_stop_event = threading.Event()
+                        short_alert_thread = threading.Thread(
+                            target=continuous_short_alert_loop,
+                            args=(short_alert_stop_event,),
+                            daemon=True,
+                        )
+                        short_alert_thread.start()
+                        print("[alert] continuous short-entry alert started")
+                elif prev_position_state == -1 and position != -1:
+                    if short_alert_stop_event is not None:
+                        short_alert_stop_event.set()
+                    short_alert_stop_event = None
+                    short_alert_thread = None
+                    print("[alert] continuous short-entry alert stopped")
+            prev_position_state = position
 
         # Price/range crossing alerts
         price_now = float(close.iloc[-1])
@@ -772,7 +809,25 @@ def main() -> None:
         # Shared, scalable x-axis window across all panels.
         end_ts = close.index.max()
         start_ts = end_ts - pd.Timedelta(minutes=view_minutes)
-        ax_price.set_xlim(start_ts, end_ts)
+        xpad_seconds = max(10, int(view_minutes * 60 * 0.02))
+        ax_price.set_xlim(
+            start_ts - pd.Timedelta(seconds=xpad_seconds),
+            end_ts + pd.Timedelta(seconds=xpad_seconds),
+        )
+
+        visible = close[(close.index >= start_ts) & (close.index <= end_ts)]
+        if visible.empty:
+            visible = close
+        y_min = float(visible.min())
+        y_max = float(visible.max())
+        if lower_bound is not None:
+            y_min = min(y_min, float(lower_bound))
+            y_max = max(y_max, float(lower_bound))
+        if upper_bound is not None:
+            y_min = min(y_min, float(upper_bound))
+            y_max = max(y_max, float(upper_bound))
+        y_pad = max(0.5, (y_max - y_min) * 0.06)
+        ax_price.set_ylim(y_min - y_pad, y_max + y_pad)
 
         fig.tight_layout()
 
@@ -780,6 +835,8 @@ def main() -> None:
     try:
         plt.show()
     finally:
+        if short_alert_stop_event is not None:
+            short_alert_stop_event.set()
         client.stop()
 
 
