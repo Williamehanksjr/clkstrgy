@@ -303,12 +303,32 @@ def seed_history(symbol: str) -> pd.DataFrame:
     if bars is None or bars.empty:
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
 
-    hist = pd.DataFrame(
-        {
-            "price": bars["Close"].astype(float),
-            "volume": bars.get("Volume", pd.Series(index=bars.index, dtype=float)).fillna(0.0).astype(float),
-        }
-    ).dropna(subset=["price"])
+    def extract_series(frame: pd.DataFrame, column_name: str) -> pd.Series:
+        # yfinance can return either flat columns or MultiIndex columns.
+        if isinstance(frame.columns, pd.MultiIndex):
+            series_or_df = None
+            if column_name in frame.columns.get_level_values(0):
+                series_or_df = frame.xs(column_name, axis=1, level=0)
+            elif column_name in frame.columns.get_level_values(1):
+                series_or_df = frame.xs(column_name, axis=1, level=1)
+            if series_or_df is None:
+                return pd.Series(index=frame.index, dtype=float)
+            if isinstance(series_or_df, pd.DataFrame):
+                if series_or_df.shape[1] == 0:
+                    return pd.Series(index=frame.index, dtype=float)
+                return pd.to_numeric(series_or_df.iloc[:, 0], errors="coerce")
+            return pd.to_numeric(series_or_df, errors="coerce")
+
+        if column_name in frame.columns:
+            return pd.to_numeric(frame[column_name], errors="coerce")
+        return pd.Series(index=frame.index, dtype=float)
+
+    price_series = extract_series(bars, "Close")
+    volume_series = extract_series(bars, "Volume").fillna(0.0)
+    hist = pd.concat([price_series.rename("price"), volume_series.rename("volume")], axis=1)
+    hist["price"] = pd.to_numeric(hist["price"], errors="coerce")
+    hist["volume"] = pd.to_numeric(hist["volume"], errors="coerce").fillna(0.0)
+    hist = hist.dropna(subset=["price"])
     hist.index = pd.to_datetime(hist.index, utc=True).floor("s")
     return hist.tail(MAX_POINTS)
 
