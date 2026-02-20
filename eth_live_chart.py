@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import matplotlib.pyplot as plt
@@ -32,10 +33,16 @@ from matplotlib.animation import FuncAnimation
 
 
 WS_URL = "wss://advanced-trade-ws.coinbase.com"
-PRODUCT_ID = "ETH-USD"
 MAX_POINTS = 1800  # Keep last 30 minutes @ 1Hz
 VOLUME_PROFILE_BINS = 30
 VALUE_AREA_FRACTION = 0.70
+DEFAULT_SYMBOL = "BTC-USD"
+SYMBOL_CHOICES = ["BTC-USD", "ETH-USD", "ETH=F", "/MET"]
+FUTURES_SYMBOL_MAP = {
+    "ETH=F": "ETH=F",
+    "/MET": "MET=F",
+}
+SESSION_STATE_PATH = Path(__file__).with_name(".last_symbol.json")
 INDICATOR_INTERVALS = {
     "5m": "5min",
     "15m": "15min",
@@ -151,6 +158,121 @@ class CoinbaseTickerClient:
             time.sleep(2)
 
 
+class YahooPollingClient:
+    def __init__(self, symbol: str, poll_seconds: float = 1.0) -> None:
+        self.symbol = symbol
+        self.poll_seconds = poll_seconds
+        self._queue: "queue.Queue[Tick]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._last_volume: Optional[float] = None
+
+    @property
+    def queue(self) -> "queue.Queue[Tick]":
+        return self._queue
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _run_forever(self) -> None:
+        try:
+            import yfinance as yf
+        except Exception:
+            print("[yf] missing dependency. Install with: python3 -m pip install yfinance")
+            return
+
+        while not self._stop_event.is_set():
+            try:
+                bars = yf.download(
+                    tickers=self.symbol,
+                    period="1d",
+                    interval="1m",
+                    progress=False,
+                    auto_adjust=False,
+                    threads=False,
+                )
+                if bars is None or bars.empty:
+                    time.sleep(self.poll_seconds)
+                    continue
+
+                last = bars.iloc[-1]
+                price = float(last["Close"])
+                total_volume = float(last.get("Volume", 0.0))
+                if self._last_volume is None:
+                    size = 0.0
+                else:
+                    size = max(0.0, total_volume - self._last_volume)
+                self._last_volume = total_volume
+                self._queue.put(Tick(ts=pd.Timestamp.utcnow(), price=price, size=size))
+            except Exception as exc:
+                print(f"[yf] error for {self.symbol}: {exc}")
+
+            time.sleep(self.poll_seconds)
+
+
+def load_last_symbol() -> str:
+    if not SESSION_STATE_PATH.exists():
+        return DEFAULT_SYMBOL
+    try:
+        payload = json.loads(SESSION_STATE_PATH.read_text())
+    except Exception:
+        return DEFAULT_SYMBOL
+    symbol = payload.get("symbol")
+    if symbol in SYMBOL_CHOICES:
+        return symbol
+    return DEFAULT_SYMBOL
+
+
+def save_last_symbol(symbol: str) -> None:
+    try:
+        SESSION_STATE_PATH.write_text(json.dumps({"symbol": symbol}, indent=2))
+    except Exception as exc:
+        print(f"[session] warning: unable to save default symbol: {exc}")
+
+
+def select_symbol_at_startup() -> str:
+    default_symbol = load_last_symbol()
+    print("\nSelect market symbol:")
+    for idx, symbol in enumerate(SYMBOL_CHOICES, start=1):
+        default_tag = " (default)" if symbol == default_symbol else ""
+        print(f"  {idx}) {symbol}{default_tag}")
+
+    try:
+        choice = input(f"Enter 1-{len(SYMBOL_CHOICES)} or press Enter for default [{default_symbol}]: ").strip()
+    except EOFError:
+        choice = ""
+
+    if choice == "":
+        selected = default_symbol
+    else:
+        try:
+            idx = int(choice) - 1
+            selected = SYMBOL_CHOICES[idx]
+        except (ValueError, IndexError):
+            print(f"[startup] invalid choice, using default: {default_symbol}")
+            selected = default_symbol
+
+    save_last_symbol(selected)
+    print(f"[startup] using symbol: {selected}")
+    return selected
+
+
+def build_data_client(display_symbol: str):
+    if display_symbol in {"BTC-USD", "ETH-USD"}:
+        return CoinbaseTickerClient(display_symbol)
+
+    yf_symbol = FUTURES_SYMBOL_MAP.get(display_symbol)
+    if yf_symbol is not None:
+        return YahooPollingClient(yf_symbol)
+
+    print(f"[startup] unknown symbol '{display_symbol}', falling back to {DEFAULT_SYMBOL}")
+    return CoinbaseTickerClient(DEFAULT_SYMBOL)
+
+
 def compute_macd(close: pd.Series) -> tuple[pd.Series, pd.Series, pd.Series]:
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -234,7 +356,8 @@ def play_alert(direction: str) -> None:
 
 
 def main() -> None:
-    client = CoinbaseTickerClient(PRODUCT_ID)
+    selected_symbol = select_symbol_at_startup()
+    client = build_data_client(selected_symbol)
     client.start()
 
     # One-second OHLCV-ish frame (using last trade price and summed size each second).
@@ -253,7 +376,7 @@ def main() -> None:
     fig, (ax_price, ax_macd, ax_rsi) = plt.subplots(
         3, 1, sharex=True, figsize=(13, 9), gridspec_kw={"height_ratios": [3, 1, 1]}
     )
-    fig.canvas.manager.set_window_title("ETH-USD Live: Price, MACD, RSI")
+    fig.canvas.manager.set_window_title(f"{selected_symbol} Live: Price, MACD, RSI")
     fig.subplots_adjust(top=0.88)
 
     interval_button = fig.text(
@@ -451,8 +574,8 @@ def main() -> None:
         ax_macd.cla()
         ax_rsi.cla()
 
-        ax_price.plot(close.index, close.values, color="white", lw=1.4, label="ETH-USD")
-        ax_price.set_title("ETH-USD Live Price with MACD+RSI Entry/Exit Points")
+        ax_price.plot(close.index, close.values, color="white", lw=1.4, label=selected_symbol)
+        ax_price.set_title(f"{selected_symbol} Live Price with MACD+RSI Entry/Exit Points")
         ax_price.set_ylabel("Price (USD)")
         ax_price.grid(alpha=0.2)
         ax_price.set_facecolor("#111111")
