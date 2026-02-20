@@ -52,6 +52,9 @@ INDICATOR_INTERVALS = {
 DEFAULT_VIEW_MINUTES = 240
 MIN_VIEW_MINUTES = 10
 MAX_VIEW_MINUTES = 2880
+POC_FILTER_MODES = ["off", "regime", "bounce"]
+POC_BOUNCE_LOOKBACK_BARS = 4
+POC_BOUNCE_TOLERANCE_PCT = 0.0015
 
 
 @dataclass
@@ -450,6 +453,7 @@ def main() -> None:
     selected_interval_label = "15m"
     interval_menu_open = False
     interval_options = list(INDICATOR_INTERVALS.keys())
+    poc_filter_mode_idx = 0
 
     fig, (ax_price, ax_macd, ax_rsi) = plt.subplots(
         3, 1, sharex=True, figsize=(13, 9), gridspec_kw={"height_ratios": [3, 1, 1]}
@@ -487,6 +491,16 @@ def main() -> None:
         0.97,
         f"Time Span: {view_minutes}m  (+/- keys)",
         ha="left",
+        va="top",
+        color="white",
+        fontsize=9,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    poc_hint = fig.text(
+        0.99,
+        0.97,
+        f"POC Filter: {POC_FILTER_MODES[poc_filter_mode_idx]}  (P key)",
+        ha="right",
         va="top",
         color="white",
         fontsize=9,
@@ -555,16 +569,22 @@ def main() -> None:
     fig.canvas.mpl_connect("button_press_event", on_click)
 
     def on_key(event) -> None:
-        nonlocal view_minutes
+        nonlocal view_minutes, poc_filter_mode_idx
         if event.key in {"+", "="}:
             view_minutes = min(MAX_VIEW_MINUTES, int(view_minutes * 1.5))
         elif event.key in {"-", "_"}:
             view_minutes = max(MIN_VIEW_MINUTES, int(view_minutes / 1.5))
+        elif event.key in {"p", "P"}:
+            poc_filter_mode_idx = (poc_filter_mode_idx + 1) % len(POC_FILTER_MODES)
+            poc_hint.set_text(f"POC Filter: {POC_FILTER_MODES[poc_filter_mode_idx]}  (P key)")
+            fig.canvas.draw_idle()
+            print(f"[poc] filter mode set to {POC_FILTER_MODES[poc_filter_mode_idx]}")
         else:
             return
-        zoom_hint.set_text(f"Time Span: {view_minutes}m  (+/- keys)")
-        fig.canvas.draw_idle()
-        print(f"[view] time span set to {view_minutes} minutes")
+        if event.key in {"+", "=", "-", "_"}:
+            zoom_hint.set_text(f"Time Span: {view_minutes}m  (+/- keys)")
+            fig.canvas.draw_idle()
+            print(f"[view] time span set to {view_minutes} minutes")
 
     fig.canvas.mpl_connect("key_press_event", on_key)
 
@@ -618,6 +638,7 @@ def main() -> None:
             rsi = compute_rsi(ind_close, period=14)
 
         poc, val, vah = volume_profile_levels(close.tail(300), vol.tail(300))
+        poc_mode = POC_FILTER_MODES[poc_filter_mode_idx]
 
         macd_rsi_long_entry_times: list[pd.Timestamp] = []
         macd_rsi_long_entry_prices: list[float] = []
@@ -639,10 +660,27 @@ def main() -> None:
                 cu = bool(cross_up.loc[ts]) if ts in cross_up.index else False
                 cd = bool(cross_down.loc[ts]) if ts in cross_down.index else False
 
-                long_entry = cu and rsi_now >= 50.0 and rsi_now <= 72.0
-                short_entry = cd and rsi_now <= 50.0 and rsi_now >= 28.0
+                long_entry_base = cu and rsi_now >= 50.0 and rsi_now <= 72.0
+                short_entry_base = cd and rsi_now <= 50.0 and rsi_now >= 28.0
                 long_exit = cd or rsi_now >= 72.0 or rsi_now <= 40.0
                 short_exit = cu or rsi_now <= 28.0 or rsi_now >= 60.0
+
+                long_poc_ok = True
+                short_poc_ok = True
+                if poc is not None and poc_mode != "off":
+                    if poc_mode == "regime":
+                        long_poc_ok = price_at_ts > poc
+                        short_poc_ok = price_at_ts < poc
+                    elif poc_mode == "bounce":
+                        prev_price = float(ind_close.shift(1).loc[ts]) if ts in ind_close.index else price_at_ts
+                        recent = ind_close.loc[:ts].tail(POC_BOUNCE_LOOKBACK_BARS)
+                        tol = max(0.5, abs(float(poc)) * POC_BOUNCE_TOLERANCE_PCT)
+                        touched = bool(((recent - float(poc)).abs() <= tol).any())
+                        long_poc_ok = touched and prev_price <= float(poc) + tol and price_at_ts > float(poc)
+                        short_poc_ok = touched and prev_price >= float(poc) - tol and price_at_ts < float(poc)
+
+                long_entry = long_entry_base and long_poc_ok
+                short_entry = short_entry_base and short_poc_ok
 
                 if position == 0:
                     if long_entry:
@@ -708,7 +746,9 @@ def main() -> None:
         ax_rsi.cla()
 
         ax_price.plot(close.index, close.values, color="white", lw=1.4, label=selected_symbol)
-        ax_price.set_title(f"{selected_symbol} Live Price with MACD+RSI Entry/Exit Points")
+        ax_price.set_title(
+            f"{selected_symbol} Live Price with MACD+RSI Entry/Exit Points (POC: {poc_mode})"
+        )
         ax_price.set_ylabel("Price (USD)")
         ax_price.grid(alpha=0.2)
         ax_price.set_facecolor("#111111")
