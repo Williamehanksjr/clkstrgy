@@ -493,11 +493,24 @@ def main() -> None:
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
     )
 
+    def stop_short_alert(manual: bool = False) -> None:
+        nonlocal short_alert_stop_event, short_alert_thread
+        if short_alert_stop_event is not None:
+            short_alert_stop_event.set()
+        short_alert_stop_event = None
+        short_alert_thread = None
+        if manual:
+            print("[alert] continuous short-entry alert stopped by click")
+
     def on_click(event) -> None:
         nonlocal lower_bound, upper_bound, next_click_is_lower
         nonlocal selected_interval_label, interval_menu_open
         if event.x is None or event.y is None:
             return
+
+        # First click while alarm is active silences it immediately.
+        if short_alert_thread is not None and short_alert_thread.is_alive():
+            stop_short_alert(manual=True)
 
         canvas = fig.canvas
         renderer = canvas.get_renderer()
@@ -671,10 +684,7 @@ def main() -> None:
                         short_alert_thread.start()
                         print("[alert] continuous short-entry alert started")
                 elif prev_position_state == -1 and position != -1:
-                    if short_alert_stop_event is not None:
-                        short_alert_stop_event.set()
-                    short_alert_stop_event = None
-                    short_alert_thread = None
+                    stop_short_alert(manual=False)
                     print("[alert] continuous short-entry alert stopped")
             prev_position_state = position
 
@@ -835,8 +845,7 @@ def main() -> None:
     try:
         plt.show()
     finally:
-        if short_alert_stop_event is not None:
-            short_alert_stop_event.set()
+        stop_short_alert(manual=False)
         client.stop()
 
 
