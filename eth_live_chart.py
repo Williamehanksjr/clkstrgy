@@ -811,6 +811,47 @@ def main() -> None:
                 zorder=5,
             )
 
+        # Bottom-of-panel volume bars (scaled to a small fraction of price panel height).
+        end_ts = close.index.max()
+        start_ts = end_ts - pd.Timedelta(minutes=view_minutes)
+        visible = close[(close.index >= start_ts) & (close.index <= end_ts)]
+        if visible.empty:
+            visible = close
+        y_min = float(visible.min())
+        y_max = float(visible.max())
+        if lower_bound is not None:
+            y_min = min(y_min, float(lower_bound))
+            y_max = max(y_max, float(lower_bound))
+        if upper_bound is not None:
+            y_min = min(y_min, float(upper_bound))
+            y_max = max(y_max, float(upper_bound))
+        y_pad = max(0.5, (y_max - y_min) * 0.06)
+        panel_span = (y_max + y_pad) - (y_min - y_pad)
+
+        visible_vol = vol[(vol.index >= start_ts) & (vol.index <= end_ts)]
+        if not visible_vol.empty and float(visible_vol.max()) > 0:
+            vol_max = float(visible_vol.max())
+            vol_heights = (visible_vol / vol_max) * (panel_span * 0.18)
+            bar_bottom = y_min - y_pad
+            vol_colors = np.where(close.reindex(visible_vol.index).diff().fillna(0.0) >= 0, "#2ecc71", "#e74c3c")
+
+            bar_width_days = 0.0005
+            if len(visible_vol.index) >= 2:
+                dt_days = (visible_vol.index[1] - visible_vol.index[0]).total_seconds() / 86400.0
+                bar_width_days = max(0.0002, dt_days * 0.8)
+
+            ax_price.bar(
+                visible_vol.index,
+                vol_heights.values,
+                bottom=bar_bottom,
+                width=bar_width_days,
+                color=vol_colors,
+                alpha=0.35,
+                align="center",
+                zorder=1,
+                label="Volume",
+            )
+
         ax_price.legend(
             loc="upper left",
             fontsize=8,
@@ -857,26 +898,12 @@ def main() -> None:
         )
 
         # Shared, scalable x-axis window across all panels.
-        end_ts = close.index.max()
-        start_ts = end_ts - pd.Timedelta(minutes=view_minutes)
         xpad_seconds = max(10, int(view_minutes * 60 * 0.02))
         ax_price.set_xlim(
             start_ts - pd.Timedelta(seconds=xpad_seconds),
             end_ts + pd.Timedelta(seconds=xpad_seconds),
         )
 
-        visible = close[(close.index >= start_ts) & (close.index <= end_ts)]
-        if visible.empty:
-            visible = close
-        y_min = float(visible.min())
-        y_max = float(visible.max())
-        if lower_bound is not None:
-            y_min = min(y_min, float(lower_bound))
-            y_max = max(y_max, float(lower_bound))
-        if upper_bound is not None:
-            y_min = min(y_min, float(upper_bound))
-            y_max = max(y_max, float(upper_bound))
-        y_pad = max(0.5, (y_max - y_min) * 0.06)
         ax_price.set_ylim(y_min - y_pad, y_max + y_pad)
 
         fig.tight_layout()
