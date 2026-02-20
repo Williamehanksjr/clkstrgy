@@ -33,7 +33,7 @@ from matplotlib.animation import FuncAnimation
 
 
 WS_URL = "wss://advanced-trade-ws.coinbase.com"
-MAX_POINTS = 1800  # Keep last 30 minutes @ 1Hz
+MAX_POINTS = 172800  # Keep up to 48 hours @ 1Hz
 VOLUME_PROFILE_BINS = 30
 VALUE_AREA_FRACTION = 0.70
 DEFAULT_SYMBOL = "BTC-USD"
@@ -49,6 +49,9 @@ INDICATOR_INTERVALS = {
     "1hr": "1h",
     "4hr": "4h",
 }
+DEFAULT_VIEW_MINUTES = 240
+MIN_VIEW_MINUTES = 10
+MAX_VIEW_MINUTES = 2880
 
 
 @dataclass
@@ -273,6 +276,43 @@ def build_data_client(display_symbol: str):
     return CoinbaseTickerClient(DEFAULT_SYMBOL)
 
 
+def seed_history(symbol: str) -> pd.DataFrame:
+    """
+    Backfill recent 1-minute candles so indicators are meaningful at startup.
+    """
+    yf_symbol = FUTURES_SYMBOL_MAP.get(symbol, symbol)
+    try:
+        import yfinance as yf
+    except Exception:
+        print("[seed] yfinance not installed; starting without historical backfill")
+        return pd.DataFrame(columns=["price", "volume"], dtype=float)
+
+    try:
+        bars = yf.download(
+            tickers=yf_symbol,
+            period="2d",
+            interval="1m",
+            progress=False,
+            auto_adjust=False,
+            threads=False,
+        )
+    except Exception as exc:
+        print(f"[seed] failed to fetch history for {symbol}: {exc}")
+        return pd.DataFrame(columns=["price", "volume"], dtype=float)
+
+    if bars is None or bars.empty:
+        return pd.DataFrame(columns=["price", "volume"], dtype=float)
+
+    hist = pd.DataFrame(
+        {
+            "price": bars["Close"].astype(float),
+            "volume": bars.get("Volume", pd.Series(index=bars.index, dtype=float)).fillna(0.0).astype(float),
+        }
+    ).dropna(subset=["price"])
+    hist.index = pd.to_datetime(hist.index, utc=True).floor("s")
+    return hist.tail(MAX_POINTS)
+
+
 def compute_macd(close: pd.Series) -> tuple[pd.Series, pd.Series, pd.Series]:
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -360,12 +400,13 @@ def main() -> None:
     client = build_data_client(selected_symbol)
     client.start()
 
-    # One-second OHLCV-ish frame (using last trade price and summed size each second).
-    df = pd.DataFrame(columns=["price", "volume"], dtype=float)
+    # Seed with 1-minute history so MACD/RSI are usable immediately.
+    df = seed_history(selected_symbol)
 
     lower_bound: Optional[float] = None
     upper_bound: Optional[float] = None
     next_click_is_lower = True
+    view_minutes = DEFAULT_VIEW_MINUTES
 
     last_above_upper: Optional[bool] = None
     last_below_lower: Optional[bool] = None
@@ -403,6 +444,17 @@ def main() -> None:
             bbox=dict(boxstyle="round,pad=0.2", facecolor="#3a3a3a", edgecolor="#666666"),
         )
         option_artists.append(option)
+
+    zoom_hint = fig.text(
+        0.01,
+        0.97,
+        f"Time Span: {view_minutes}m  (+/- keys)",
+        ha="left",
+        va="top",
+        color="white",
+        fontsize=9,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
 
     def on_click(event) -> None:
         nonlocal lower_bound, upper_bound, next_click_is_lower
@@ -451,6 +503,20 @@ def main() -> None:
         next_click_is_lower = not next_click_is_lower
 
     fig.canvas.mpl_connect("button_press_event", on_click)
+
+    def on_key(event) -> None:
+        nonlocal view_minutes
+        if event.key in {"+", "="}:
+            view_minutes = min(MAX_VIEW_MINUTES, int(view_minutes * 1.5))
+        elif event.key in {"-", "_"}:
+            view_minutes = max(MIN_VIEW_MINUTES, int(view_minutes / 1.5))
+        else:
+            return
+        zoom_hint.set_text(f"Time Span: {view_minutes}m  (+/- keys)")
+        fig.canvas.draw_idle()
+        print(f"[view] time span set to {view_minutes} minutes")
+
+    fig.canvas.mpl_connect("key_press_event", on_key)
 
     def ingest_queue() -> None:
         nonlocal df
@@ -682,6 +748,11 @@ def main() -> None:
             labelcolor="white",
             framealpha=0.95,
         )
+
+        # Shared, scalable x-axis window across all panels.
+        end_ts = close.index.max()
+        start_ts = end_ts - pd.Timedelta(minutes=view_minutes)
+        ax_price.set_xlim(start_ts, end_ts)
 
         fig.tight_layout()
 
