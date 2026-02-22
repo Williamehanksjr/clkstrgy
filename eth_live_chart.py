@@ -37,10 +37,11 @@ MAX_POINTS = 172800  # Keep up to 48 hours @ 1Hz
 VOLUME_PROFILE_BINS = 30
 VALUE_AREA_FRACTION = 0.70
 DEFAULT_SYMBOL = "BTC-USD"
-SYMBOL_CHOICES = ["BTC-USD", "ETH-USD", "ETH=F", "/MET"]
-FUTURES_SYMBOL_MAP = {
-    "ETH=F": "ETH=F",
-    "/MET": "MET=F",
+SYMBOL_CHOICES = ["BTC-USD", "ETH-USD", "ETH=F", "MET=F", "/MET"]
+YF_SYMBOL_CANDIDATES = {
+    "ETH=F": ["ETH=F", "ETH1!", "ETH-USD"],
+    "MET=F": ["MET=F", "ETH1!", "ETH-USD"],
+    "/MET": ["MET=F", "ETH1!", "ETH-USD"],
 }
 SESSION_STATE_PATH = Path(__file__).with_name(".last_symbol.json")
 INDICATOR_INTERVALS = {
@@ -166,13 +167,16 @@ class CoinbaseTickerClient:
 
 
 class YahooPollingClient:
-    def __init__(self, symbol: str, poll_seconds: float = 1.0) -> None:
-        self.symbol = symbol
+    def __init__(self, display_symbol: str, symbol_candidates: list[str], poll_seconds: float = 1.0) -> None:
+        self.display_symbol = display_symbol
+        self.symbol_candidates = symbol_candidates
         self.poll_seconds = poll_seconds
         self._queue: "queue.Queue[Tick]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._last_volume: Optional[float] = None
+        self._active_symbol: Optional[str] = None
+        self._warned_no_data = False
 
     @property
     def queue(self) -> "queue.Queue[Tick]":
@@ -194,21 +198,35 @@ class YahooPollingClient:
 
         while not self._stop_event.is_set():
             try:
-                bars = yf.download(
-                    tickers=self.symbol,
+                bars, used_symbol = fetch_yf_history(
+                    yf=yf,
+                    symbol_candidates=self.symbol_candidates,
                     period="1d",
                     interval="1m",
-                    progress=False,
-                    auto_adjust=False,
-                    threads=False,
                 )
                 if bars is None or bars.empty:
+                    if not self._warned_no_data:
+                        print(
+                            f"[yf] no data for {self.display_symbol}. "
+                            f"Tried: {', '.join(self.symbol_candidates)}"
+                        )
+                        self._warned_no_data = True
                     time.sleep(self.poll_seconds)
                     continue
+                self._warned_no_data = False
+                if used_symbol is not None and used_symbol != self._active_symbol:
+                    self._active_symbol = used_symbol
+                    self._last_volume = None
+                    print(f"[yf] using symbol {used_symbol} for {self.display_symbol}")
 
                 last = bars.iloc[-1]
-                price = float(last["Close"])
-                total_volume = float(last.get("Volume", 0.0))
+                price = float(pd.to_numeric(last.get("Close"), errors="coerce"))
+                if np.isnan(price):
+                    time.sleep(self.poll_seconds)
+                    continue
+                total_volume = float(pd.to_numeric(last.get("Volume", 0.0), errors="coerce"))
+                if np.isnan(total_volume):
+                    total_volume = 0.0
                 if self._last_volume is None:
                     size = 0.0
                 else:
@@ -216,7 +234,7 @@ class YahooPollingClient:
                 self._last_volume = total_volume
                 self._queue.put(Tick(ts=pd.Timestamp.utcnow(), price=price, size=size))
             except Exception as exc:
-                print(f"[yf] error for {self.symbol}: {exc}")
+                print(f"[yf] error for {self.display_symbol}: {exc}")
 
             time.sleep(self.poll_seconds)
 
@@ -268,13 +286,37 @@ def select_symbol_at_startup() -> str:
     return selected
 
 
+def get_yf_candidates(symbol: str) -> list[str]:
+    return YF_SYMBOL_CANDIDATES.get(symbol, [symbol])
+
+
+def fetch_yf_history(
+    yf,
+    symbol_candidates: list[str],
+    period: str,
+    interval: str,
+) -> tuple[Optional[pd.DataFrame], Optional[str]]:
+    for candidate in symbol_candidates:
+        try:
+            bars = yf.Ticker(candidate).history(
+                period=period,
+                interval=interval,
+                auto_adjust=False,
+            )
+        except Exception:
+            continue
+        if bars is not None and not bars.empty:
+            return bars, candidate
+    return None, None
+
+
 def build_data_client(display_symbol: str):
     if display_symbol in {"BTC-USD", "ETH-USD"}:
         return CoinbaseTickerClient(display_symbol)
 
-    yf_symbol = FUTURES_SYMBOL_MAP.get(display_symbol)
-    if yf_symbol is not None:
-        return YahooPollingClient(yf_symbol)
+    yf_candidates = get_yf_candidates(display_symbol)
+    if yf_candidates:
+        return YahooPollingClient(display_symbol=display_symbol, symbol_candidates=yf_candidates)
 
     print(f"[startup] unknown symbol '{display_symbol}', falling back to {DEFAULT_SYMBOL}")
     return CoinbaseTickerClient(DEFAULT_SYMBOL)
@@ -284,7 +326,7 @@ def seed_history(symbol: str) -> pd.DataFrame:
     """
     Backfill recent 1-minute candles so indicators are meaningful at startup.
     """
-    yf_symbol = FUTURES_SYMBOL_MAP.get(symbol, symbol)
+    yf_candidates = get_yf_candidates(symbol)
     try:
         import yfinance as yf
     except Exception:
@@ -292,20 +334,21 @@ def seed_history(symbol: str) -> pd.DataFrame:
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
 
     try:
-        bars = yf.download(
-            tickers=yf_symbol,
+        bars, used_symbol = fetch_yf_history(
+            yf=yf,
+            symbol_candidates=yf_candidates,
             period="2d",
             interval="1m",
-            progress=False,
-            auto_adjust=False,
-            threads=False,
         )
     except Exception as exc:
         print(f"[seed] failed to fetch history for {symbol}: {exc}")
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
 
     if bars is None or bars.empty:
+        print(f"[seed] no history for {symbol}. Tried: {', '.join(yf_candidates)}")
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
+    if used_symbol is not None:
+        print(f"[seed] using symbol {used_symbol} for {symbol} history")
 
     def extract_series(frame: pd.DataFrame, column_name: str) -> pd.Series:
         # yfinance can return either flat columns or MultiIndex columns.
