@@ -45,6 +45,7 @@ FUTURES_SYMBOL_MAP = {
 SESSION_STATE_PATH = Path(__file__).with_name(".last_symbol.json")
 INDICATOR_INTERVALS = {
     "5m": "5min",
+    "1m": "1min",
     "15m": "15min",
     "1hr": "1h",
     "4hr": "4h",
