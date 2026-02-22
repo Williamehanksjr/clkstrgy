@@ -464,7 +464,7 @@ def main() -> None:
 
     interval_button = fig.text(
         0.5,
-        0.97,
+        0.94,
         f"Indicator Interval: {selected_interval_label} ▼",
         ha="center",
         va="top",
@@ -476,7 +476,7 @@ def main() -> None:
     for idx, label in enumerate(interval_options):
         option = fig.text(
             0.5,
-            0.94 - (idx * 0.03),
+            0.91 - (idx * 0.03),
             label,
             ha="center",
             va="top",
@@ -873,6 +873,7 @@ def main() -> None:
         ax_macd.axhline(0, color="gray", lw=0.8)
         ax_macd.set_ylabel("MACD")
         ax_macd.grid(alpha=0.2)
+        ax_macd.set_facecolor("#d9d9d9")
         ax_macd.legend(
             loc="upper left",
             fontsize=8,
@@ -889,6 +890,7 @@ def main() -> None:
         ax_rsi.set_ylabel("RSI")
         ax_rsi.set_xlabel("Time (UTC)")
         ax_rsi.grid(alpha=0.2)
+        ax_rsi.set_facecolor("#b2ffff")
         ax_rsi.legend(
             loc="upper left",
             fontsize=8,
