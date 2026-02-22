@@ -15,11 +15,13 @@ Features:
 from __future__ import annotations
 
 import json
+import io
 import queue
 import ssl
 import subprocess
 import threading
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -198,12 +200,28 @@ class YahooPollingClient:
 
         while not self._stop_event.is_set():
             try:
-                bars, used_symbol = fetch_yf_history(
-                    yf=yf,
-                    symbol_candidates=self.symbol_candidates,
-                    period="1d",
-                    interval="1m",
-                )
+                if self._active_symbol is not None:
+                    bars, used_symbol = fetch_yf_history(
+                        yf=yf,
+                        symbol_candidates=[self._active_symbol],
+                        period="1d",
+                        interval="1m",
+                    )
+                    if bars is None or bars.empty:
+                        self._active_symbol = None
+                        bars, used_symbol = fetch_yf_history(
+                            yf=yf,
+                            symbol_candidates=self.symbol_candidates,
+                            period="1d",
+                            interval="1m",
+                        )
+                else:
+                    bars, used_symbol = fetch_yf_history(
+                        yf=yf,
+                        symbol_candidates=self.symbol_candidates,
+                        period="1d",
+                        interval="1m",
+                    )
                 if bars is None or bars.empty:
                     if not self._warned_no_data:
                         print(
@@ -298,11 +316,12 @@ def fetch_yf_history(
 ) -> tuple[Optional[pd.DataFrame], Optional[str]]:
     for candidate in symbol_candidates:
         try:
-            bars = yf.Ticker(candidate).history(
-                period=period,
-                interval=interval,
-                auto_adjust=False,
-            )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                bars = yf.Ticker(candidate).history(
+                    period=period,
+                    interval=interval,
+                    auto_adjust=False,
+                )
         except Exception:
             continue
         if bars is not None and not bars.empty:
