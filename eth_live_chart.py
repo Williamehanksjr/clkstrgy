@@ -59,6 +59,7 @@ MAX_VIEW_MINUTES = 2880
 POC_FILTER_MODES = ["off", "regime", "bounce"]
 POC_BOUNCE_LOOKBACK_BARS = 4
 POC_BOUNCE_TOLERANCE_PCT = 0.0015
+ENABLE_INITIAL_BACKFILL = False
 
 
 @dataclass
@@ -500,8 +501,10 @@ def main() -> None:
     client = build_data_client(selected_symbol)
     client.start()
 
-    # Seed with 1-minute history so MACD/RSI are usable immediately.
-    df = seed_history(selected_symbol)
+    # Optional startup history backfill.
+    df = seed_history(selected_symbol) if ENABLE_INITIAL_BACKFILL else pd.DataFrame(
+        columns=["price", "volume"], dtype=float
+    )
 
     lower_bound: Optional[float] = None
     upper_bound: Optional[float] = None
