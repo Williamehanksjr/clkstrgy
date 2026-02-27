@@ -1,27 +1,22 @@
 #!/usr/bin/env python3
 """
-Live ETH-USD chart with MACD, RSI, and a simple volume-profile-based entry signal.
+Live market chart with MACD, RSI, and volume-profile-based entry signals.
 
 Features:
-- Streams Coinbase Advanced Trade websocket ticker for ETH-USD.
-- Updates plots every second (price + entry points, MACD, RSI).
-- Alternating click behavior on price chart:
-  - Click 1: set lower range bound (yellow line)
-  - Click 2: set upper range bound (red line)
-  - Click 3: set lower again, and so on
+- Streams live spot data for BTC-USD/ETH-USD via Coinbase websocket.
+- Updates plots every second (price + entry/exit points, MACD, RSI).
+- Click once to set lower bound, once to set upper bound, then adjust nearest bound.
 - Plays alerts when price crosses below lower bound or above upper bound.
 """
 
 from __future__ import annotations
 
 import json
-import io
 import queue
 import ssl
 import subprocess
 import threading
 import time
-from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -39,27 +34,69 @@ MAX_POINTS = 172800  # Keep up to 48 hours @ 1Hz
 VOLUME_PROFILE_BINS = 30
 VALUE_AREA_FRACTION = 0.70
 DEFAULT_SYMBOL = "BTC-USD"
-SYMBOL_CHOICES = ["BTC-USD", "ETH-USD", "ETH=F", "MET=F", "/MET"]
-YF_SYMBOL_CANDIDATES = {
-    "ETH=F": ["ETH=F", "ETH1!", "ETH-USD"],
-    "MET=F": ["MET=F", "ETH1!", "ETH-USD"],
-    "/MET": ["MET=F", "ETH1!", "ETH-USD"],
-}
+SYMBOL_CHOICES = ["BTC-USD", "ETH-USD"]
 SESSION_STATE_PATH = Path(__file__).with_name(".last_symbol.json")
 INDICATOR_INTERVALS = {
-    "5m": "5min",
     "1m": "1min",
+    "2m": "2min",
+    "3m": "3min",
+    "4m": "4min",
+    "5m": "5min",
+    "10m": "10min",
     "15m": "15min",
     "1hr": "1h",
     "4hr": "4h",
 }
+PROFILE_PRESETS = {
+    "1": {
+        "name": "Scalp",
+        "view_minutes": 60,
+        "interval_label": "1m",
+        "price_zoom": 1.8,
+        "poc_mode": "off",
+        "signal_quality_min": 2,
+    },
+    "2": {
+        "name": "Intraday",
+        "view_minutes": 240,
+        "interval_label": "5m",
+        "price_zoom": 1.0,
+        "poc_mode": "regime",
+        "signal_quality_min": 3,
+    },
+    "3": {
+        "name": "Swing",
+        "view_minutes": 1440,
+        "interval_label": "15m",
+        "price_zoom": 0.65,
+        "poc_mode": "bounce",
+        "signal_quality_min": 4,
+    },
+}
 DEFAULT_VIEW_MINUTES = 240
 MIN_VIEW_MINUTES = 10
 MAX_VIEW_MINUTES = 2880
+MIN_PRICE_ZOOM = 0.3
+MAX_PRICE_ZOOM = 6.0
+PRICE_ZOOM_STEP = 1.2
+MIN_MACD_ZOOM = 0.4
+MAX_MACD_ZOOM = 6.0
+MACD_ZOOM_STEP = 1.2
 POC_FILTER_MODES = ["off", "regime", "bounce"]
+SIGNAL_STYLES = ["trend", "reversal"]
 POC_BOUNCE_LOOKBACK_BARS = 4
 POC_BOUNCE_TOLERANCE_PCT = 0.0015
-ENABLE_INITIAL_BACKFILL = False
+ENABLE_INITIAL_BACKFILL = True
+SIGNAL_MOVE_MULTIPLIER = 1.25
+SIGNAL_VOLUME_MULTIPLIER = 1.20
+SIGNAL_QUALITY_MIN_LOWER = 1
+SIGNAL_QUALITY_MIN_UPPER = 5
+PRE_SIGNAL_NEAR_CROSS_RATIO = 0.35
+EXIT_MACD_CONFIRM_BARS = 2
+LONG_EXIT_RSI_TP = 72.0
+LONG_EXIT_RSI_SL = 35.0
+SHORT_EXIT_RSI_TP = 28.0
+SHORT_EXIT_RSI_SL = 65.0
 
 
 @dataclass
@@ -76,6 +113,7 @@ class CoinbaseTickerClient:
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._last_price: Optional[float] = None
+        self._last_volume_24h: Optional[float] = None
         self._ws: Optional[websocket.WebSocketApp] = None
 
     @property
@@ -120,14 +158,32 @@ class CoinbaseTickerClient:
                 if ticker.get("product_id") != self.product_id:
                     continue
                 price_str = ticker.get("price")
-                size_str = ticker.get("last_size", "0")
+                size_str = ticker.get("last_size")
+                vol24h_str = ticker.get("volume_24_h")
                 if price_str is None:
                     continue
                 try:
                     price = float(price_str)
-                    size = float(size_str)
                 except (TypeError, ValueError):
                     continue
+
+                # Prefer trade size when provided; otherwise infer from 24h volume delta.
+                size = 0.0
+                if size_str is not None:
+                    try:
+                        size = float(size_str)
+                    except (TypeError, ValueError):
+                        size = 0.0
+
+                if size <= 0.0 and vol24h_str is not None:
+                    try:
+                        vol24h = float(vol24h_str)
+                        if self._last_volume_24h is not None:
+                            size = max(0.0, vol24h - self._last_volume_24h)
+                        self._last_volume_24h = vol24h
+                    except (TypeError, ValueError):
+                        pass
+
                 self._last_price = price
                 tick = Tick(ts=pd.Timestamp.utcnow(), price=price, size=size)
                 self._queue.put(tick)
@@ -167,95 +223,6 @@ class CoinbaseTickerClient:
             if self._stop_event.is_set():
                 break
             time.sleep(2)
-
-
-class YahooPollingClient:
-    def __init__(self, display_symbol: str, symbol_candidates: list[str], poll_seconds: float = 1.0) -> None:
-        self.display_symbol = display_symbol
-        self.symbol_candidates = symbol_candidates
-        self.poll_seconds = poll_seconds
-        self._queue: "queue.Queue[Tick]" = queue.Queue()
-        self._thread: Optional[threading.Thread] = None
-        self._stop_event = threading.Event()
-        self._last_volume: Optional[float] = None
-        self._active_symbol: Optional[str] = None
-        self._warned_no_data = False
-
-    @property
-    def queue(self) -> "queue.Queue[Tick]":
-        return self._queue
-
-    def start(self) -> None:
-        self._thread = threading.Thread(target=self._run_forever, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-
-    def _run_forever(self) -> None:
-        try:
-            import yfinance as yf
-        except Exception:
-            print("[yf] missing dependency. Install with: python3 -m pip install yfinance")
-            return
-
-        while not self._stop_event.is_set():
-            try:
-                if self._active_symbol is not None:
-                    bars, used_symbol = fetch_yf_history(
-                        yf=yf,
-                        symbol_candidates=[self._active_symbol],
-                        period="1d",
-                        interval="1m",
-                    )
-                    if bars is None or bars.empty:
-                        self._active_symbol = None
-                        bars, used_symbol = fetch_yf_history(
-                            yf=yf,
-                            symbol_candidates=self.symbol_candidates,
-                            period="1d",
-                            interval="1m",
-                        )
-                else:
-                    bars, used_symbol = fetch_yf_history(
-                        yf=yf,
-                        symbol_candidates=self.symbol_candidates,
-                        period="1d",
-                        interval="1m",
-                    )
-                if bars is None or bars.empty:
-                    if not self._warned_no_data:
-                        print(
-                            f"[yf] no data for {self.display_symbol}. "
-                            f"Tried: {', '.join(self.symbol_candidates)}"
-                        )
-                        self._warned_no_data = True
-                    time.sleep(self.poll_seconds)
-                    continue
-                self._warned_no_data = False
-                if used_symbol is not None and used_symbol != self._active_symbol:
-                    self._active_symbol = used_symbol
-                    self._last_volume = None
-                    print(f"[yf] using symbol {used_symbol} for {self.display_symbol}")
-
-                last = bars.iloc[-1]
-                price = float(pd.to_numeric(last.get("Close"), errors="coerce"))
-                if np.isnan(price):
-                    time.sleep(self.poll_seconds)
-                    continue
-                total_volume = float(pd.to_numeric(last.get("Volume", 0.0), errors="coerce"))
-                if np.isnan(total_volume):
-                    total_volume = 0.0
-                if self._last_volume is None:
-                    size = 0.0
-                else:
-                    size = max(0.0, total_volume - self._last_volume)
-                self._last_volume = total_volume
-                self._queue.put(Tick(ts=pd.Timestamp.utcnow(), price=price, size=size))
-            except Exception as exc:
-                print(f"[yf] error for {self.display_symbol}: {exc}")
-
-            time.sleep(self.poll_seconds)
 
 
 def load_last_symbol() -> str:
@@ -305,48 +272,18 @@ def select_symbol_at_startup() -> str:
     return selected
 
 
-def get_yf_candidates(symbol: str) -> list[str]:
-    return YF_SYMBOL_CANDIDATES.get(symbol, [symbol])
-
-
-def fetch_yf_history(
-    yf,
-    symbol_candidates: list[str],
-    period: str,
-    interval: str,
-) -> tuple[Optional[pd.DataFrame], Optional[str]]:
-    for candidate in symbol_candidates:
-        try:
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                bars = yf.Ticker(candidate).history(
-                    period=period,
-                    interval=interval,
-                    auto_adjust=False,
-                )
-        except Exception:
-            continue
-        if bars is not None and not bars.empty:
-            return bars, candidate
-    return None, None
-
-
 def build_data_client(display_symbol: str):
-    if display_symbol in {"BTC-USD", "ETH-USD"}:
-        return CoinbaseTickerClient(display_symbol)
-
-    yf_candidates = get_yf_candidates(display_symbol)
-    if yf_candidates:
-        return YahooPollingClient(display_symbol=display_symbol, symbol_candidates=yf_candidates)
-
-    print(f"[startup] unknown symbol '{display_symbol}', falling back to {DEFAULT_SYMBOL}")
-    return CoinbaseTickerClient(DEFAULT_SYMBOL)
+    if display_symbol not in {"BTC-USD", "ETH-USD"}:
+        print(f"[startup] unsupported symbol '{display_symbol}', falling back to {DEFAULT_SYMBOL}")
+        return CoinbaseTickerClient(DEFAULT_SYMBOL)
+    return CoinbaseTickerClient(display_symbol)
 
 
 def seed_history(symbol: str) -> pd.DataFrame:
     """
     Backfill recent 1-minute candles so indicators are meaningful at startup.
+    Live updates still come from Coinbase websocket.
     """
-    yf_candidates = get_yf_candidates(symbol)
     try:
         import yfinance as yf
     except Exception:
@@ -354,21 +291,18 @@ def seed_history(symbol: str) -> pd.DataFrame:
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
 
     try:
-        bars, used_symbol = fetch_yf_history(
-            yf=yf,
-            symbol_candidates=yf_candidates,
+        bars = yf.Ticker(symbol).history(
             period="2d",
             interval="1m",
+            auto_adjust=False,
         )
     except Exception as exc:
         print(f"[seed] failed to fetch history for {symbol}: {exc}")
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
 
     if bars is None or bars.empty:
-        print(f"[seed] no history for {symbol}. Tried: {', '.join(yf_candidates)}")
+        print(f"[seed] no history for {symbol}")
         return pd.DataFrame(columns=["price", "volume"], dtype=float)
-    if used_symbol is not None:
-        print(f"[seed] using symbol {used_symbol} for {symbol} history")
 
     def extract_series(frame: pd.DataFrame, column_name: str) -> pd.Series:
         # yfinance can return either flat columns or MultiIndex columns.
@@ -476,7 +410,12 @@ def volume_profile_levels(
 def play_alert(direction: str) -> None:
     print(f"[alert] price crossed {direction}")
     try:
-        sound = "/System/Library/Sounds/Glass.aiff"
+        if "above" in direction:
+            sound = "/System/Library/Sounds/Hero.aiff"
+        elif "below" in direction:
+            sound = "/System/Library/Sounds/Basso.aiff"
+        else:
+            sound = "/System/Library/Sounds/Glass.aiff"
         subprocess.Popen(["afplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         print("\a", end="", flush=True)
@@ -496,9 +435,22 @@ def continuous_short_alert_loop(stop_event: threading.Event) -> None:
         stop_event.wait(1.2)
 
 
+def continuous_upper_alert_loop(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        play_alert("above upper range")
+        stop_event.wait(1.2)
+
+
+def continuous_lower_alert_loop(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        play_alert("below lower range")
+        stop_event.wait(1.2)
+
+
 def main() -> None:
     selected_symbol = select_symbol_at_startup()
     client = build_data_client(selected_symbol)
+    is_tick_stream = isinstance(client, CoinbaseTickerClient)
     client.start()
 
     # Optional startup history backfill.
@@ -508,18 +460,35 @@ def main() -> None:
 
     lower_bound: Optional[float] = None
     upper_bound: Optional[float] = None
-    next_click_is_lower = True
     view_minutes = DEFAULT_VIEW_MINUTES
+    price_zoom = 1.0
+    macd_zoom = 1.0
 
     last_above_upper: Optional[bool] = None
     last_below_lower: Optional[bool] = None
     prev_position_state: Optional[int] = None
     short_alert_stop_event: Optional[threading.Event] = None
     short_alert_thread: Optional[threading.Thread] = None
-    selected_interval_label = "15m"
+    upper_alert_stop_event: Optional[threading.Event] = None
+    upper_alert_thread: Optional[threading.Thread] = None
+    lower_alert_stop_event: Optional[threading.Event] = None
+    lower_alert_thread: Optional[threading.Thread] = None
+    selected_interval_label = "5m"
     interval_menu_open = False
     interval_options = list(INDICATOR_INTERVALS.keys())
-    poc_filter_mode_idx = 0
+    poc_filter_mode_idx = POC_FILTER_MODES.index("regime")
+    active_profile_key = "2"
+    signal_quality_min = int(PROFILE_PRESETS[active_profile_key]["signal_quality_min"])
+    signal_style_idx = 0
+    manual_position = 0
+    manual_long_entry_times: list[pd.Timestamp] = []
+    manual_long_entry_prices: list[float] = []
+    manual_short_entry_times: list[pd.Timestamp] = []
+    manual_short_entry_prices: list[float] = []
+    manual_long_exit_times: list[pd.Timestamp] = []
+    manual_long_exit_prices: list[float] = []
+    manual_short_exit_times: list[pd.Timestamp] = []
+    manual_short_exit_prices: list[float] = []
 
     fig, (ax_price, ax_macd, ax_rsi) = plt.subplots(
         3, 1, sharex=True, figsize=(13, 9), gridspec_kw={"height_ratios": [3, 1, 1]}
@@ -529,7 +498,7 @@ def main() -> None:
 
     interval_button = fig.text(
         0.5,
-        0.94,
+        0.955,
         f"Indicator Interval: {selected_interval_label} ▼",
         ha="center",
         va="top",
@@ -541,7 +510,7 @@ def main() -> None:
     for idx, label in enumerate(interval_options):
         option = fig.text(
             0.5,
-            0.91 - (idx * 0.03),
+            0.925 - (idx * 0.03),
             label,
             ha="center",
             va="top",
@@ -552,26 +521,106 @@ def main() -> None:
         )
         option_artists.append(option)
 
-    zoom_hint = fig.text(
-        0.01,
-        0.97,
-        f"Time Span: {view_minutes}m  (+/- keys)",
-        ha="left",
-        va="top",
-        color="white",
-        fontsize=9,
-        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
-    )
-    poc_hint = fig.text(
+    command_1_hint = fig.text(
         0.99,
-        0.97,
-        f"POC Filter: {POC_FILTER_MODES[poc_filter_mode_idx]}  (P key)",
+        0.998,
+        "Go Long",
         ha="right",
         va="top",
         color="white",
-        fontsize=9,
+        fontsize=8,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
     )
+    command_2_hint = fig.text(
+        0.99,
+        0.980,
+        "Exit Trade",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    command_3_hint = fig.text(
+        0.99,
+        0.962,
+        "Go Short",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    command_4_hint = fig.text(
+        0.99,
+        0.944,
+        "Exit Trade",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    command_5_hint = fig.text(
+        0.99,
+        0.926,
+        "Increase Period",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    command_6_hint = fig.text(
+        0.99,
+        0.908,
+        "Decrease Period",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    command_7_hint = fig.text(
+        0.99,
+        0.890,
+        "Zoom In",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    command_8_hint = fig.text(
+        0.99,
+        0.872,
+        "Zoom Out",
+        ha="right",
+        va="top",
+        color="white",
+        fontsize=8,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#2b2b2b", edgecolor="#666666"),
+    )
+    def refresh_timing_hints() -> None:
+        return
+
+    refresh_timing_hints()
+
+    def apply_profile(profile_key: str) -> None:
+        nonlocal view_minutes, selected_interval_label, price_zoom, poc_filter_mode_idx, active_profile_key
+        nonlocal signal_quality_min
+        profile = PROFILE_PRESETS[profile_key]
+        view_minutes = int(profile["view_minutes"])
+        selected_interval_label = str(profile["interval_label"])
+        price_zoom = float(profile["price_zoom"])
+        signal_quality_min = int(profile["signal_quality_min"])
+        poc_mode_name = str(profile["poc_mode"])
+        if poc_mode_name in POC_FILTER_MODES:
+            poc_filter_mode_idx = POC_FILTER_MODES.index(poc_mode_name)
+        active_profile_key = profile_key
+        interval_button.set_text(f"Indicator Interval: {selected_interval_label} ▼")
+        fig.canvas.draw_idle()
+        print(f"[profile] {profile['name']} preset applied")
 
     def stop_short_alert(manual: bool = False) -> None:
         nonlocal short_alert_stop_event, short_alert_thread
@@ -582,8 +631,26 @@ def main() -> None:
         if manual:
             print("[alert] continuous short-entry alert stopped by click")
 
+    def stop_upper_alert(manual: bool = False) -> None:
+        nonlocal upper_alert_stop_event, upper_alert_thread
+        if upper_alert_stop_event is not None:
+            upper_alert_stop_event.set()
+        upper_alert_stop_event = None
+        upper_alert_thread = None
+        if manual:
+            print("[alert] continuous upper-range alert stopped by click")
+
+    def stop_lower_alert(manual: bool = False) -> None:
+        nonlocal lower_alert_stop_event, lower_alert_thread
+        if lower_alert_stop_event is not None:
+            lower_alert_stop_event.set()
+        lower_alert_stop_event = None
+        lower_alert_thread = None
+        if manual:
+            print("[alert] continuous lower-range alert stopped by click")
+
     def on_click(event) -> None:
-        nonlocal lower_bound, upper_bound, next_click_is_lower
+        nonlocal lower_bound, upper_bound, view_minutes, price_zoom, manual_position
         nonlocal selected_interval_label, interval_menu_open
         if event.x is None or event.y is None:
             return
@@ -591,9 +658,88 @@ def main() -> None:
         # First click while alarm is active silences it immediately.
         if short_alert_thread is not None and short_alert_thread.is_alive():
             stop_short_alert(manual=True)
+        if upper_alert_thread is not None and upper_alert_thread.is_alive():
+            stop_upper_alert(manual=True)
+        if lower_alert_thread is not None and lower_alert_thread.is_alive():
+            stop_lower_alert(manual=True)
 
         canvas = fig.canvas
         renderer = canvas.get_renderer()
+        command_1_bbox = command_1_hint.get_window_extent(renderer=renderer)
+        if command_1_bbox.contains(event.x, event.y):
+            if not df.empty:
+                manual_long_entry_times.append(df.index[-1])
+                manual_long_entry_prices.append(float(df["price"].iloc[-1]))
+                manual_position = 1
+            update(0)
+            canvas.draw_idle()
+            print("[trade] manual go long")
+            return
+        command_2_bbox = command_2_hint.get_window_extent(renderer=renderer)
+        if command_2_bbox.contains(event.x, event.y):
+            if not df.empty and manual_position == 1:
+                manual_long_exit_times.append(df.index[-1])
+                manual_long_exit_prices.append(float(df["price"].iloc[-1]))
+            elif not df.empty and manual_position == -1:
+                manual_short_exit_times.append(df.index[-1])
+                manual_short_exit_prices.append(float(df["price"].iloc[-1]))
+            manual_position = 0
+            update(0)
+            canvas.draw_idle()
+            print("[trade] manual exit")
+            return
+        command_3_bbox = command_3_hint.get_window_extent(renderer=renderer)
+        if command_3_bbox.contains(event.x, event.y):
+            if not df.empty:
+                manual_short_entry_times.append(df.index[-1])
+                manual_short_entry_prices.append(float(df["price"].iloc[-1]))
+                manual_position = -1
+            update(0)
+            canvas.draw_idle()
+            print("[trade] manual go short")
+            return
+        command_4_bbox = command_4_hint.get_window_extent(renderer=renderer)
+        if command_4_bbox.contains(event.x, event.y):
+            if not df.empty and manual_position == 1:
+                manual_long_exit_times.append(df.index[-1])
+                manual_long_exit_prices.append(float(df["price"].iloc[-1]))
+            elif not df.empty and manual_position == -1:
+                manual_short_exit_times.append(df.index[-1])
+                manual_short_exit_prices.append(float(df["price"].iloc[-1]))
+            manual_position = 0
+            update(0)
+            canvas.draw_idle()
+            print("[trade] manual exit")
+            return
+        command_5_bbox = command_5_hint.get_window_extent(renderer=renderer)
+        if command_5_bbox.contains(event.x, event.y):
+            view_minutes = min(MAX_VIEW_MINUTES, int(view_minutes * 1.5))
+            update(0)
+            canvas.draw_idle()
+            print(f"[view] period increased to {view_minutes}m")
+            return
+        command_6_bbox = command_6_hint.get_window_extent(renderer=renderer)
+        if command_6_bbox.contains(event.x, event.y):
+            view_minutes = max(MIN_VIEW_MINUTES, int(view_minutes / 1.5))
+            update(0)
+            canvas.draw_idle()
+            print(f"[view] period decreased to {view_minutes}m")
+            return
+        command_7_bbox = command_7_hint.get_window_extent(renderer=renderer)
+        if command_7_bbox.contains(event.x, event.y):
+            price_zoom = min(MAX_PRICE_ZOOM, price_zoom * PRICE_ZOOM_STEP)
+            update(0)
+            canvas.draw_idle()
+            print(f"[view] zoom in to {price_zoom:.2f}x")
+            return
+        command_8_bbox = command_8_hint.get_window_extent(renderer=renderer)
+        if command_8_bbox.contains(event.x, event.y):
+            price_zoom = max(MIN_PRICE_ZOOM, price_zoom / PRICE_ZOOM_STEP)
+            update(0)
+            canvas.draw_idle()
+            print(f"[view] zoom out to {price_zoom:.2f}x")
+            return
+
         interval_bbox = interval_button.get_window_extent(renderer=renderer)
         if interval_bbox.contains(event.x, event.y):
             interval_menu_open = not interval_menu_open
@@ -612,6 +758,7 @@ def main() -> None:
                     for opt in option_artists:
                         opt.set_visible(False)
                     print(f"[interval] MACD/RSI interval set to {selected_interval_label}")
+                    update(0)
                     canvas.draw_idle()
                     return
             interval_menu_open = False
@@ -624,35 +771,142 @@ def main() -> None:
             return
 
         y = float(event.ydata)
-        if next_click_is_lower:
+        if lower_bound is None:
             lower_bound = y
             print(f"[range] lower set to {lower_bound:.2f}")
+            return
+
+        if upper_bound is None:
+            upper_bound = y
+            if upper_bound < lower_bound:
+                lower_bound, upper_bound = upper_bound, lower_bound
+            print(f"[range] upper set to {upper_bound:.2f}")
+            return
+
+        if abs(y - lower_bound) <= abs(y - upper_bound):
+            lower_bound = y
+            changed = "lower"
         else:
             upper_bound = y
-            print(f"[range] upper set to {upper_bound:.2f}")
-        next_click_is_lower = not next_click_is_lower
+            changed = "upper"
+        if upper_bound < lower_bound:
+            lower_bound, upper_bound = upper_bound, lower_bound
+            print(f"[range] bounds swapped after {changed} adjustment")
+        print(f"[range] lower={lower_bound:.2f} upper={upper_bound:.2f}")
 
     fig.canvas.mpl_connect("button_press_event", on_click)
 
     def on_key(event) -> None:
-        nonlocal view_minutes, poc_filter_mode_idx
-        if event.key in {"+", "="}:
+        nonlocal manual_position, view_minutes, price_zoom, macd_zoom
+        nonlocal poc_filter_mode_idx, signal_quality_min, signal_style_idx
+        if event.key == "1":
+            if not df.empty:
+                manual_long_entry_times.append(df.index[-1])
+                manual_long_entry_prices.append(float(df["price"].iloc[-1]))
+                manual_position = 1
+            update(0)
+            fig.canvas.draw_idle()
+            print("[trade] manual go long")
+        elif event.key == "2":
+            if not df.empty and manual_position == 1:
+                manual_long_exit_times.append(df.index[-1])
+                manual_long_exit_prices.append(float(df["price"].iloc[-1]))
+            elif not df.empty and manual_position == -1:
+                manual_short_exit_times.append(df.index[-1])
+                manual_short_exit_prices.append(float(df["price"].iloc[-1]))
+            manual_position = 0
+            update(0)
+            fig.canvas.draw_idle()
+            print("[trade] manual exit")
+        elif event.key == "3":
+            if not df.empty:
+                manual_short_entry_times.append(df.index[-1])
+                manual_short_entry_prices.append(float(df["price"].iloc[-1]))
+                manual_position = -1
+            update(0)
+            fig.canvas.draw_idle()
+            print("[trade] manual go short")
+        elif event.key == "4":
+            if not df.empty and manual_position == 1:
+                manual_long_exit_times.append(df.index[-1])
+                manual_long_exit_prices.append(float(df["price"].iloc[-1]))
+            elif not df.empty and manual_position == -1:
+                manual_short_exit_times.append(df.index[-1])
+                manual_short_exit_prices.append(float(df["price"].iloc[-1]))
+            manual_position = 0
+            update(0)
+            fig.canvas.draw_idle()
+            print("[trade] manual exit")
+        elif event.key == "5":
             view_minutes = min(MAX_VIEW_MINUTES, int(view_minutes * 1.5))
-        elif event.key in {"-", "_"}:
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[view] period increased to {view_minutes}m")
+        elif event.key == "6":
             view_minutes = max(MIN_VIEW_MINUTES, int(view_minutes / 1.5))
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[view] period decreased to {view_minutes}m")
+        elif event.key == "7":
+            price_zoom = min(MAX_PRICE_ZOOM, price_zoom * PRICE_ZOOM_STEP)
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[view] zoom in to {price_zoom:.2f}x")
+        elif event.key == "8":
+            price_zoom = max(MIN_PRICE_ZOOM, price_zoom / PRICE_ZOOM_STEP)
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[view] zoom out to {price_zoom:.2f}x")
         elif event.key in {"p", "P"}:
             poc_filter_mode_idx = (poc_filter_mode_idx + 1) % len(POC_FILTER_MODES)
-            poc_hint.set_text(f"POC Filter: {POC_FILTER_MODES[poc_filter_mode_idx]}  (P key)")
+            update(0)
             fig.canvas.draw_idle()
-            print(f"[poc] filter mode set to {POC_FILTER_MODES[poc_filter_mode_idx]}")
-        else:
-            return
-        if event.key in {"+", "=", "-", "_"}:
-            zoom_hint.set_text(f"Time Span: {view_minutes}m  (+/- keys)")
+            print(f"[signal] POC filter mode set to {POC_FILTER_MODES[poc_filter_mode_idx]}")
+        elif event.key in {"q", "Q"}:
+            signal_quality_min += 1
+            if signal_quality_min > SIGNAL_QUALITY_MIN_UPPER:
+                signal_quality_min = SIGNAL_QUALITY_MIN_LOWER
+            update(0)
             fig.canvas.draw_idle()
-            print(f"[view] time span set to {view_minutes} minutes")
+            print(f"[signal] quality threshold set to >= {signal_quality_min}/5")
+        elif event.key in {"m", "M"}:
+            signal_style_idx = (signal_style_idx + 1) % len(SIGNAL_STYLES)
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[signal] mode set to {SIGNAL_STYLES[signal_style_idx]}")
+        elif event.key in {"k", "K"}:
+            macd_zoom = min(MAX_MACD_ZOOM, macd_zoom * MACD_ZOOM_STEP)
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[view] MACD zoom in to {macd_zoom:.2f}x")
+        elif event.key in {"j", "J"}:
+            macd_zoom = max(MIN_MACD_ZOOM, macd_zoom / MACD_ZOOM_STEP)
+            update(0)
+            fig.canvas.draw_idle()
+            print(f"[view] MACD zoom out to {macd_zoom:.2f}x")
 
     fig.canvas.mpl_connect("key_press_event", on_key)
+
+    def on_scroll(event) -> None:
+        nonlocal price_zoom, macd_zoom
+        step = getattr(event, "step", 0)
+        if step == 0:
+            return
+        if event.inaxes == ax_price:
+            if step > 0:
+                price_zoom = min(MAX_PRICE_ZOOM, price_zoom * PRICE_ZOOM_STEP)
+            else:
+                price_zoom = max(MIN_PRICE_ZOOM, price_zoom / PRICE_ZOOM_STEP)
+        elif event.inaxes == ax_macd:
+            if step > 0:
+                macd_zoom = min(MAX_MACD_ZOOM, macd_zoom * MACD_ZOOM_STEP)
+            else:
+                macd_zoom = max(MIN_MACD_ZOOM, macd_zoom / MACD_ZOOM_STEP)
+        else:
+            return
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect("scroll_event", on_scroll)
 
     def ingest_queue() -> None:
         nonlocal df
@@ -670,7 +924,7 @@ def main() -> None:
                 df.loc[second_ts, ["price", "volume"]] = [tick.price, tick.size]
             has_new = True
 
-        if not has_new and not df.empty:
+        if is_tick_stream and not has_new and not df.empty:
             # Hold last price and zero volume on missing ticks, keeping 1Hz cadence.
             now = pd.Timestamp.utcnow().floor("s")
             if now > df.index[-1]:
@@ -682,18 +936,21 @@ def main() -> None:
     def update(_frame_idx: int):
         nonlocal last_above_upper, last_below_lower, prev_position_state
         nonlocal short_alert_stop_event, short_alert_thread
+        nonlocal upper_alert_stop_event, upper_alert_thread
+        nonlocal lower_alert_stop_event, lower_alert_thread
 
         ingest_queue()
         if df.empty:
             return
 
         view = df.copy()
-        close = view["price"]
+        raw_close = view["price"]
         vol = view["volume"].fillna(0.0)
 
         interval_rule = INDICATOR_INTERVALS[selected_interval_label]
         indicator_df = view.resample(interval_rule).agg({"price": "last", "volume": "sum"}).dropna()
         ind_close = indicator_df["price"]
+        plot_close = ind_close if not ind_close.empty else raw_close
 
         macd = pd.Series(dtype=float)
         signal = pd.Series(dtype=float)
@@ -702,8 +959,18 @@ def main() -> None:
         if not ind_close.empty:
             macd, signal, hist = compute_macd(ind_close)
             rsi = compute_rsi(ind_close, period=14)
+        vol_by_bar = indicator_df["volume"] if not indicator_df.empty else pd.Series(dtype=float)
+        abs_move = ind_close.diff().abs() if not ind_close.empty else pd.Series(dtype=float)
+        move_baseline = abs_move.rolling(20, min_periods=5).median() if not abs_move.empty else pd.Series(dtype=float)
+        vol_baseline = (
+            vol_by_bar.rolling(20, min_periods=5).mean() if not vol_by_bar.empty else pd.Series(dtype=float)
+        )
+        entry_quality_threshold = signal_quality_min
+        move_multiplier = SIGNAL_MOVE_MULTIPLIER
+        volume_multiplier = SIGNAL_VOLUME_MULTIPLIER
+        near_cross_ratio = PRE_SIGNAL_NEAR_CROSS_RATIO
 
-        poc, val, vah = volume_profile_levels(close.tail(300), vol.tail(300))
+        poc, val, vah = volume_profile_levels(raw_close.tail(300), vol.tail(300))
         poc_mode = POC_FILTER_MODES[poc_filter_mode_idx]
 
         macd_rsi_long_entry_times: list[pd.Timestamp] = []
@@ -714,9 +981,26 @@ def main() -> None:
         macd_rsi_short_entry_prices: list[float] = []
         macd_rsi_short_exit_times: list[pd.Timestamp] = []
         macd_rsi_short_exit_prices: list[float] = []
+        pre_long_times: list[pd.Timestamp] = []
+        pre_long_prices: list[float] = []
+        pre_short_times: list[pd.Timestamp] = []
+        pre_short_prices: list[float] = []
         if len(ind_close) >= 2:
+            exit_macd_confirm_bars = EXIT_MACD_CONFIRM_BARS
+            long_exit_rsi_tp = LONG_EXIT_RSI_TP
+            long_exit_rsi_sl = LONG_EXIT_RSI_SL
+            short_exit_rsi_tp = SHORT_EXIT_RSI_TP
+            short_exit_rsi_sl = SHORT_EXIT_RSI_SL
             cross_up = (macd.shift(1) <= signal.shift(1)) & (macd > signal)
             cross_down = (macd.shift(1) >= signal.shift(1)) & (macd < signal)
+            macd_below_confirm = (
+                (macd < signal).astype(int).rolling(exit_macd_confirm_bars, min_periods=exit_macd_confirm_bars).sum()
+                >= exit_macd_confirm_bars
+            )
+            macd_above_confirm = (
+                (macd > signal).astype(int).rolling(exit_macd_confirm_bars, min_periods=exit_macd_confirm_bars).sum()
+                >= exit_macd_confirm_bars
+            )
             # Combined MACD + RSI signal state machine.
             # 0 = flat, 1 = long, -1 = short
             position = 0
@@ -726,10 +1010,43 @@ def main() -> None:
                 cu = bool(cross_up.loc[ts]) if ts in cross_up.index else False
                 cd = bool(cross_down.loc[ts]) if ts in cross_down.index else False
 
-                long_entry_base = cu and rsi_now >= 50.0 and rsi_now <= 72.0
-                short_entry_base = cd and rsi_now <= 50.0 and rsi_now >= 28.0
-                long_exit = cd or rsi_now >= 72.0 or rsi_now <= 40.0
-                short_exit = cu or rsi_now <= 28.0 or rsi_now >= 60.0
+                if SIGNAL_STYLES[signal_style_idx] == "trend":
+                    long_entry_base = cu and rsi_now >= 50.0 and rsi_now <= 72.0
+                    short_entry_base = cd and rsi_now <= 50.0 and rsi_now >= 28.0
+                    long_exit = (
+                        bool(macd_below_confirm.loc[ts]) or rsi_now >= long_exit_rsi_tp or rsi_now <= long_exit_rsi_sl
+                    )
+                    short_exit = (
+                        bool(macd_above_confirm.loc[ts]) or rsi_now <= short_exit_rsi_tp or rsi_now >= short_exit_rsi_sl
+                    )
+                    rsi_long_strength = 55.0 <= rsi_now <= 68.0
+                    rsi_short_strength = 32.0 <= rsi_now <= 45.0
+                else:
+                    # Reversal mode: lean into oversold/overbought turnarounds.
+                    long_entry_base = cu and rsi_now >= 30.0 and rsi_now <= 52.0
+                    short_entry_base = cd and rsi_now <= 70.0 and rsi_now >= 48.0
+                    long_exit = (
+                        bool(macd_below_confirm.loc[ts]) or rsi_now >= long_exit_rsi_tp or rsi_now <= long_exit_rsi_sl
+                    )
+                    short_exit = (
+                        bool(macd_above_confirm.loc[ts]) or rsi_now <= short_exit_rsi_tp or rsi_now >= short_exit_rsi_sl
+                    )
+                    rsi_long_strength = 35.0 <= rsi_now <= 52.0
+                    rsi_short_strength = 48.0 <= rsi_now <= 65.0
+
+                prev_price = float(ind_close.shift(1).loc[ts]) if ts in ind_close.index else price_at_ts
+                bar_move = abs(price_at_ts - prev_price)
+                move_ref = float(move_baseline.loc[ts]) if ts in move_baseline.index else np.nan
+                move_ok = bool(np.isfinite(move_ref) and move_ref > 0 and bar_move >= (move_ref * move_multiplier))
+
+                vol_now = float(vol_by_bar.loc[ts]) if ts in vol_by_bar.index else 0.0
+                vol_ref = float(vol_baseline.loc[ts]) if ts in vol_baseline.index else np.nan
+                volume_ok = bool(np.isfinite(vol_ref) and vol_ref > 0 and vol_now >= (vol_ref * volume_multiplier))
+
+                hist_now = float(hist.loc[ts]) if ts in hist.index else 0.0
+                hist_prev = float(hist.shift(1).loc[ts]) if ts in hist.index else 0.0
+                momentum_long_ok = hist_now > 0 and hist_now > hist_prev
+                momentum_short_ok = hist_now < 0 and hist_now < hist_prev
 
                 long_poc_ok = True
                 short_poc_ok = True
@@ -738,15 +1055,58 @@ def main() -> None:
                         long_poc_ok = price_at_ts > poc
                         short_poc_ok = price_at_ts < poc
                     elif poc_mode == "bounce":
-                        prev_price = float(ind_close.shift(1).loc[ts]) if ts in ind_close.index else price_at_ts
                         recent = ind_close.loc[:ts].tail(POC_BOUNCE_LOOKBACK_BARS)
                         tol = max(0.5, abs(float(poc)) * POC_BOUNCE_TOLERANCE_PCT)
                         touched = bool(((recent - float(poc)).abs() <= tol).any())
                         long_poc_ok = touched and prev_price <= float(poc) + tol and price_at_ts > float(poc)
                         short_poc_ok = touched and prev_price >= float(poc) - tol and price_at_ts < float(poc)
 
-                long_entry = long_entry_base and long_poc_ok
-                short_entry = short_entry_base and short_poc_ok
+                long_quality = int(long_poc_ok) + int(rsi_long_strength) + int(move_ok) + int(volume_ok) + int(
+                    momentum_long_ok
+                )
+                short_quality = int(short_poc_ok) + int(rsi_short_strength) + int(move_ok) + int(volume_ok) + int(
+                    momentum_short_ok
+                )
+                long_entry = long_entry_base and long_quality >= entry_quality_threshold
+                short_entry = short_entry_base and short_quality >= entry_quality_threshold
+
+                # Heads-up pre-signals: show setup quality before full entry confirmation.
+                macd_gap = float(macd.loc[ts] - signal.loc[ts]) if ts in macd.index and ts in signal.index else 0.0
+                prev_macd_gap = (
+                    float(macd.shift(1).loc[ts] - signal.shift(1).loc[ts])
+                    if ts in macd.index and ts in signal.index
+                    else macd_gap
+                )
+                near_cross = abs(macd_gap) <= max(1e-9, abs(prev_macd_gap) * near_cross_ratio)
+
+                pre_long = (
+                    position == 0
+                    and not long_entry
+                    and long_quality >= max(1, entry_quality_threshold - 1)
+                    and long_poc_ok
+                    and rsi_long_strength
+                    and momentum_long_ok
+                    and macd_gap <= 0
+                    and macd_gap > prev_macd_gap
+                    and near_cross
+                )
+                pre_short = (
+                    position == 0
+                    and not short_entry
+                    and short_quality >= max(1, entry_quality_threshold - 1)
+                    and short_poc_ok
+                    and rsi_short_strength
+                    and momentum_short_ok
+                    and macd_gap >= 0
+                    and macd_gap < prev_macd_gap
+                    and near_cross
+                )
+                if pre_long:
+                    pre_long_times.append(ts)
+                    pre_long_prices.append(price_at_ts)
+                if pre_short:
+                    pre_short_times.append(ts)
+                    pre_short_prices.append(price_at_ts)
 
                 if position == 0:
                     if long_entry:
@@ -793,27 +1153,93 @@ def main() -> None:
             prev_position_state = position
 
         # Price/range crossing alerts
-        price_now = float(close.iloc[-1])
+        price_now = float(raw_close.iloc[-1])
         if lower_bound is not None:
             below = price_now < lower_bound
             if last_below_lower is False and below is True:
                 play_alert("below lower range")
+            if below:
+                if lower_alert_thread is None or not lower_alert_thread.is_alive():
+                    lower_alert_stop_event = threading.Event()
+                    lower_alert_thread = threading.Thread(
+                        target=continuous_lower_alert_loop,
+                        args=(lower_alert_stop_event,),
+                        daemon=True,
+                    )
+                    lower_alert_thread.start()
+                    print("[alert] continuous lower-range alert started")
+            else:
+                if lower_alert_thread is not None and lower_alert_thread.is_alive():
+                    stop_lower_alert(manual=False)
+                    print("[alert] continuous lower-range alert stopped")
             last_below_lower = below
+        else:
+            if lower_alert_thread is not None and lower_alert_thread.is_alive():
+                stop_lower_alert(manual=False)
+                print("[alert] continuous lower-range alert stopped")
 
         if upper_bound is not None:
             above = price_now > upper_bound
             if last_above_upper is False and above is True:
                 play_alert("above upper range")
+            if above:
+                if upper_alert_thread is None or not upper_alert_thread.is_alive():
+                    upper_alert_stop_event = threading.Event()
+                    upper_alert_thread = threading.Thread(
+                        target=continuous_upper_alert_loop,
+                        args=(upper_alert_stop_event,),
+                        daemon=True,
+                    )
+                    upper_alert_thread.start()
+                    print("[alert] continuous upper-range alert started")
+            else:
+                if upper_alert_thread is not None and upper_alert_thread.is_alive():
+                    stop_upper_alert(manual=False)
+                    print("[alert] continuous upper-range alert stopped")
             last_above_upper = above
+        else:
+            if upper_alert_thread is not None and upper_alert_thread.is_alive():
+                stop_upper_alert(manual=False)
+                print("[alert] continuous upper-range alert stopped")
 
         # Draw
         ax_price.cla()
         ax_macd.cla()
         ax_rsi.cla()
 
-        ax_price.plot(close.index, close.values, color="white", lw=1.4, label=selected_symbol)
+        ax_price.plot(plot_close.index, plot_close.values, color="white", lw=1.4, label=selected_symbol)
+        # Radar-style blip on latest price point.
+        last_ts = raw_close.index[-1]
+        last_price = float(raw_close.iloc[-1])
+        pulse = (np.sin(time.time() * 4.0) + 1.0) / 2.0
+        ring_size = 100 + (pulse * 240)
+        ring_alpha = 0.14 + (pulse * 0.20)
+        ax_price.scatter(
+            [last_ts],
+            [last_price],
+            s=ring_size,
+            facecolors="none",
+            edgecolors="#00e5ff",
+            linewidths=1.6,
+            alpha=ring_alpha,
+            zorder=8,
+        )
+        ax_price.scatter(
+            [last_ts],
+            [last_price],
+            s=30,
+            color="#00e5ff",
+            edgecolors="white",
+            linewidths=0.6,
+            zorder=9,
+        )
         ax_price.set_title(
-            f"{selected_symbol} Live Price with MACD+RSI Entry/Exit Points (POC: {poc_mode})"
+            (
+                f"{selected_symbol} Live Price with MACD+RSI Entry/Exit Points "
+                f"(POC: {poc_mode}, SQ>={entry_quality_threshold}/5, Mode: {SIGNAL_STYLES[signal_style_idx]})"
+            ),
+            y=0.94,
+            fontsize=10,
         )
         ax_price.set_ylabel("Price (USD)")
         ax_price.grid(alpha=0.2)
@@ -842,19 +1268,34 @@ def main() -> None:
                 macd_rsi_long_entry_prices,
                 marker="^",
                 color="lime",
-                s=50,
+                s=44,
+                edgecolors="#111111",
+                linewidths=0.4,
                 label=f"Long entry (MACD+RSI {selected_interval_label})",
                 zorder=5,
             )
-        if macd_rsi_long_exit_times:
+        if manual_long_entry_times:
             ax_price.scatter(
-                macd_rsi_long_exit_times,
-                macd_rsi_long_exit_prices,
+                manual_long_entry_times,
+                manual_long_entry_prices,
+                marker="^",
+                color="#00e676",
+                s=52,
+                edgecolors="white",
+                linewidths=0.6,
+                label="Manual long",
+                zorder=6,
+            )
+        if manual_long_exit_times:
+            ax_price.scatter(
+                manual_long_exit_times,
+                manual_long_exit_prices,
                 marker="x",
-                color="#b2ff59",
-                s=55,
-                label=f"Long exit (MACD+RSI {selected_interval_label})",
-                zorder=5,
+                color="#00e676",
+                s=58,
+                linewidths=1.4,
+                label="Exit long",
+                zorder=7,
             )
         if macd_rsi_short_entry_times:
             ax_price.scatter(
@@ -862,27 +1303,65 @@ def main() -> None:
                 macd_rsi_short_entry_prices,
                 marker="v",
                 color="magenta",
-                s=50,
+                s=44,
+                edgecolors="#111111",
+                linewidths=0.4,
                 label=f"Short entry (MACD+RSI {selected_interval_label})",
                 zorder=5,
             )
-        if macd_rsi_short_exit_times:
+        if manual_short_entry_times:
             ax_price.scatter(
-                macd_rsi_short_exit_times,
-                macd_rsi_short_exit_prices,
+                manual_short_entry_times,
+                manual_short_entry_prices,
+                marker="v",
+                color="#ff4fc3",
+                s=52,
+                edgecolors="white",
+                linewidths=0.6,
+                label="Manual short",
+                zorder=6,
+            )
+        if manual_short_exit_times:
+            ax_price.scatter(
+                manual_short_exit_times,
+                manual_short_exit_prices,
                 marker="x",
-                color="#ff80ab",
-                s=55,
-                label=f"Short exit (MACD+RSI {selected_interval_label})",
-                zorder=5,
+                color="#ff5252",
+                s=58,
+                linewidths=1.4,
+                label="Exit short",
+                zorder=7,
+            )
+        if pre_long_times:
+            ax_price.scatter(
+                pre_long_times,
+                pre_long_prices,
+                marker="o",
+                facecolors="none",
+                edgecolors="#ffd54f",
+                s=26,
+                linewidths=1.0,
+                label="Pre-long setup",
+                zorder=4,
+            )
+        if pre_short_times:
+            ax_price.scatter(
+                pre_short_times,
+                pre_short_prices,
+                marker="o",
+                facecolors="none",
+                edgecolors="#80deea",
+                s=26,
+                linewidths=1.0,
+                label="Pre-short setup",
+                zorder=4,
             )
 
-        # Bottom-of-panel volume bars (scaled to a small fraction of price panel height).
-        end_ts = close.index.max()
+        end_ts = raw_close.index.max()
         start_ts = end_ts - pd.Timedelta(minutes=view_minutes)
-        visible = close[(close.index >= start_ts) & (close.index <= end_ts)]
+        visible = plot_close[(plot_close.index >= start_ts) & (plot_close.index <= end_ts)]
         if visible.empty:
-            visible = close
+            visible = plot_close
         y_min = float(visible.min())
         y_max = float(visible.max())
         if lower_bound is not None:
@@ -892,53 +1371,50 @@ def main() -> None:
             y_min = min(y_min, float(upper_bound))
             y_max = max(y_max, float(upper_bound))
         y_pad = max(0.5, (y_max - y_min) * 0.06)
-        panel_span = (y_max + y_pad) - (y_min - y_pad)
-
-        visible_vol = vol[(vol.index >= start_ts) & (vol.index <= end_ts)]
-        if not visible_vol.empty and float(visible_vol.max()) > 0:
-            vol_max = float(visible_vol.max())
-            vol_heights = (visible_vol / vol_max) * (panel_span * 0.18)
-            bar_bottom = y_min - y_pad
-            vol_colors = np.where(close.reindex(visible_vol.index).diff().fillna(0.0) >= 0, "#2ecc71", "#e74c3c")
-
-            bar_width_days = 0.0005
-            if len(visible_vol.index) >= 2:
-                dt_days = (visible_vol.index[1] - visible_vol.index[0]).total_seconds() / 86400.0
-                bar_width_days = max(0.0002, dt_days * 0.8)
-
-            ax_price.bar(
-                visible_vol.index,
-                vol_heights.values,
-                bottom=bar_bottom,
-                width=bar_width_days,
-                color=vol_colors,
-                alpha=0.35,
-                align="center",
-                zorder=1,
-                label="Volume",
-            )
+        center = (y_max + y_min) / 2.0
+        half_span = ((y_max - y_min) / 2.0) + y_pad
+        zoomed_half_span = max(0.2, half_span / price_zoom)
 
         ax_price.legend(
             loc="upper left",
-            fontsize=8,
+            fontsize=7,
             facecolor="#202020",
             edgecolor="#666666",
             labelcolor="white",
             framealpha=0.95,
+            ncol=2,
+            columnspacing=0.9,
+            handlelength=1.5,
+            borderpad=0.5,
         )
 
         ax_macd.plot(macd.index, macd.values, label=f"MACD ({selected_interval_label})", color="#00d4ff", lw=1.1)
         ax_macd.plot(signal.index, signal.values, label="Signal", color="#ff8f00", lw=1.1)
         colors = np.where(hist.values >= 0, "#4caf50", "#f44336") if not hist.empty else []
-        bar_width = 0.003
+        bar_width = 0.004
         if len(hist.index) >= 2:
             dt_days = (hist.index[1] - hist.index[0]).total_seconds() / 86400.0
-            bar_width = max(0.001, dt_days * 0.65)
-        ax_macd.bar(hist.index, hist.values, color=colors, alpha=0.55, width=bar_width, label="Hist")
+            bar_width = max(0.0015, dt_days * 0.95)
+        ax_macd.bar(hist.index, hist.values, color=colors, alpha=0.75, width=bar_width, label="Hist")
         ax_macd.axhline(0, color="gray", lw=0.8)
+        macd_components = []
+        if not macd.empty:
+            macd_components.append(macd.values)
+        if not signal.empty:
+            macd_components.append(signal.values)
+        if not hist.empty:
+            macd_components.append(hist.values)
+        if macd_components:
+            macd_vals = np.concatenate(macd_components)
+            macd_min = float(np.nanmin(macd_vals))
+            macd_max = float(np.nanmax(macd_vals))
+            macd_span = max(1e-6, macd_max - macd_min)
+            macd_center = (macd_max + macd_min) / 2.0
+            macd_half = (macd_span * 0.6) / macd_zoom
+            ax_macd.set_ylim(macd_center - macd_half, macd_center + macd_half)
         ax_macd.set_ylabel("MACD")
         ax_macd.grid(alpha=0.2)
-        ax_macd.set_facecolor("#d9d9d9")
+        ax_macd.set_facecolor("#8c8c8c")
         ax_macd.legend(
             loc="upper left",
             fontsize=8,
@@ -972,7 +1448,7 @@ def main() -> None:
             end_ts + pd.Timedelta(seconds=xpad_seconds),
         )
 
-        ax_price.set_ylim(y_min - y_pad, y_max + y_pad)
+        ax_price.set_ylim(center - zoomed_half_span, center + zoomed_half_span)
 
         fig.tight_layout()
 
@@ -981,6 +1457,8 @@ def main() -> None:
         plt.show()
     finally:
         stop_short_alert(manual=False)
+        stop_upper_alert(manual=False)
+        stop_lower_alert(manual=False)
         client.stop()
 
 
